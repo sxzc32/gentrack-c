@@ -65,13 +65,22 @@ int db_plan_get_detail(int plan_id, char *out_icao24, size_t s1,
 int db_plan_delete(int id);
 
 /* ---------- ADSB 报文 ---------- */
-/* 插入一条 ADSB 报文，direction: send / recv */
+/* 插入一条生成的(send) ADSB 报文到 adsb_messages 表 */
 int db_adsb_insert(int flight_plan_id, const char *icao24, const char *callsign,
                    double lat, double lon, double alt, double vel,
                    double heading, double vrate, double ts,
                    const char *raw, const char *direction);
+/* 插入一条接收的(recv) ADSB 报文到 adsb_messages_recv 表 */
+int db_adsb_insert_recv(const char *icao24, const char *callsign,
+                        double lat, double lon, double alt, double vel,
+                        double heading, double vrate, double ts,
+                        const char *raw);
+/* 查询生成的(send)报文: 按飞行计划 */
 char *db_adsb_list(int flight_plan_id, int limit);
-char *db_adsb_list_recent(int limit);   /* 最近报文（不区分计划） */
+/* 查询生成的(send)最近报文 */
+char *db_adsb_list_recent(int limit);
+/* 查询接收的(recv)最近报文 */
+char *db_adsb_list_recv_recent(int limit);
 
 /* ---------- 预警 ---------- */
 int db_alert_create(int flight_plan_id, const char *type, const char *severity,

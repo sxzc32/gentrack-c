@@ -404,6 +404,20 @@ static struct MHD_Response *h_adsb_list(struct MHD_Connection *conn, int *out_st
     return ok_response(out_status, data);
 }
 
+/* 查询接收的(recv) ADSB 报文 */
+static struct MHD_Response *h_adsb_recv_list(struct MHD_Connection *conn, int *out_status)
+{
+    (void)conn;
+    const char *limit_s = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "limit");
+    int limit = limit_s ? atoi(limit_s) : 200;
+    if (limit <= 0 || limit > 5000) limit = 200;
+    char *s = db_adsb_list_recv_recent(limit);
+    if (!s) s = strdup("[]");
+    cJSON *data = cJSON_Parse(s);
+    free(s);
+    return ok_response(out_status, data);
+}
+
 /* 手动发送一条 ADSB 报文（direction=send），并广播 */
 static struct MHD_Response *h_adsb_send(ConnState *st, int *out_status)
 {
@@ -577,7 +591,11 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
         }
     }
 
-    /* ADSB 报文 */
+    /* ADSB 接收报文(recv) — 必须在 parse_id 之前匹配 */
+    if (strcmp(url, "/api/adsb/recv") == 0 && strcasecmp(method, "GET") == 0)
+        return h_adsb_recv_list(conn, out_status);
+
+    /* ADSB 报文(生成的/send) */
     if (parse_id(url, "/api/adsb", &id)) {
         if (id == 0) {
             if (strcasecmp(method, "GET") == 0)  return h_adsb_list(conn, out_status, 0);

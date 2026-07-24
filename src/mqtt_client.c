@@ -29,9 +29,9 @@ static void on_message(struct mosquitto *m, void *ud, const struct mosquitto_mes
     AdsbMessage am = {0};
     int rc = cat21_from_hex(text, &am);
     if (rc == 0) {
-        /* 解析成功：持久化原始 CAT21 hex（direction=recv）并广播给前端 */
-        db_adsb_insert(0, am.icao24, am.callsign, am.lat, am.lon, am.alt,
-                       am.vel, am.heading, am.vrate, am.ts, text, "recv");
+        /* 解析成功：存入 adsb_messages_recv 表（接收报文独立存储）并广播给前端 */
+        db_adsb_insert_recv(am.icao24, am.callsign, am.lat, am.lon, am.alt,
+                            am.vel, am.heading, am.vrate, am.ts, text);
         websocket_broadcast(text);
 
         /* 简单预警：高度低于 150m 视为低空告警 */

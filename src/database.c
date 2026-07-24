@@ -620,6 +620,33 @@ int db_adsb_insert(int flight_plan_id, const char *icao24, const char *callsign,
     return ret;
 }
 
+/* 插入接收的(recv) ADSB 报文到 adsb_messages_recv 表 */
+int db_adsb_insert_recv(const char *icao24, const char *callsign,
+                        double lat, double lon, double alt, double vel,
+                        double heading, double vrate, double ts,
+                        const char *raw)
+{
+    if (!g_conn) return -1;
+    char *e_ic = esc(icao24);
+    char *e_cs = esc(callsign ? callsign : "");
+    char *e_raw = esc(raw ? raw : "");
+    char sql[1024];
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO adsb_messages_recv(icao24,callsign,latitude,longitude,"
+             "altitude,velocity,heading,vertical_rate,timestamp,raw_message) "
+             "VALUES('%s','%s',%.6f,%.6f,%.2f,%.2f,%.2f,%.2f,%.3f,'%s')",
+             e_ic, e_cs,
+             lat, lon, alt, vel, heading, vrate, ts, e_raw);
+    free(e_ic); free(e_cs); free(e_raw);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int ret = (PQresultStatus(r) == PGRES_COMMAND_OK) ? 0 : -1;
+    if (ret != 0) fprintf(stderr, "[db] adsb recv insert: %s\n", PQerrorMessage(g_conn));
+    PQclear(r);
+    DB_UNLOCK();
+    return ret;
+}
+
 char *db_adsb_list(int flight_plan_id, int limit)
 {
     if (!g_conn) return NULL;
@@ -684,6 +711,44 @@ char *db_adsb_list_recent(int limit)
                 PQgetvalue(r,i,3), PQgetvalue(r,i,4), PQgetvalue(r,i,5), PQgetvalue(r,i,6),
                 PQgetvalue(r,i,7), PQgetvalue(r,i,8), PQgetvalue(r,i,9),
                 e_raw, PQgetvalue(r,i,11), PQgetvalue(r,i,12));
+            free(e_raw);
+            while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
+            memcpy(out+off, buf, m); off += m;
+        }
+        off += snprintf(out+off, cap-off, "]");
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return out;
+}
+
+/* 查询接收的(recv)最近报文 */
+char *db_adsb_list_recv_recent(int limit)
+{
+    if (!g_conn) return NULL;
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "SELECT id,icao24,callsign,latitude,longitude,altitude,velocity,heading,"
+             "vertical_rate,timestamp,raw_message,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
+             "FROM adsb_messages_recv ORDER BY timestamp DESC LIMIT %d", limit);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    char *out = NULL;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK) {
+        int n = PQntuples(r);
+        size_t cap = 8192; out = malloc(cap); size_t off = 0;
+        off += snprintf(out+off, cap-off, "[");
+        for (int i = 0; i < n; i++) {
+            char *e_raw = esc(PQgetvalue(r,i,10));
+            char buf[1024];
+            int m = snprintf(buf, sizeof(buf),
+                "%s{\"id\":%s,\"icao24\":\"%s\",\"callsign\":\"%s\",\"lat\":%s,\"lon\":%s,"
+                "\"alt\":%s,\"vel\":%s,\"heading\":%s,\"vrate\":%s,\"ts\":%s,"
+                "\"raw_message\":\"%s\",\"direction\":\"recv\",\"created_at\":\"%s\"}",
+                i ? "," : "", PQgetvalue(r,i,0), PQgetvalue(r,i,1), PQgetvalue(r,i,2),
+                PQgetvalue(r,i,3), PQgetvalue(r,i,4), PQgetvalue(r,i,5), PQgetvalue(r,i,6),
+                PQgetvalue(r,i,7), PQgetvalue(r,i,8), PQgetvalue(r,i,9),
+                e_raw, PQgetvalue(r,i,11));
             free(e_raw);
             while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
             memcpy(out+off, buf, m); off += m;

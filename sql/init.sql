@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS flight_plans (
     updated_at TIMESTAMP DEFAULT now()
 );
 
--- ADSB报文表
+-- ADSB报文表(生成的/send 报文)
 CREATE TABLE IF NOT EXISTS adsb_messages (
     id SERIAL PRIMARY KEY,
     flight_plan_id INTEGER REFERENCES flight_plans(id),
@@ -70,6 +70,22 @@ CREATE TABLE IF NOT EXISTS adsb_messages (
     timestamp DOUBLE PRECISION NOT NULL,
     raw_message TEXT,
     direction VARCHAR(16) DEFAULT 'send',
+    created_at TIMESTAMP DEFAULT now()
+);
+
+-- ADSB报文表(接收的/recv 报文)
+CREATE TABLE IF NOT EXISTS adsb_messages_recv (
+    id SERIAL PRIMARY KEY,
+    icao24 VARCHAR(8) NOT NULL,
+    callsign VARCHAR(16),
+    latitude DOUBLE PRECISION,
+    longitude DOUBLE PRECISION,
+    altitude DOUBLE PRECISION,
+    velocity DOUBLE PRECISION,
+    heading DOUBLE PRECISION,
+    vertical_rate DOUBLE PRECISION,
+    timestamp DOUBLE PRECISION NOT NULL,
+    raw_message TEXT,
     created_at TIMESTAMP DEFAULT now()
 );
 
@@ -94,5 +110,7 @@ CREATE INDEX IF NOT EXISTS idx_flight_plans_status ON flight_plans(status);
 CREATE INDEX IF NOT EXISTS idx_adsb_messages_icao24 ON adsb_messages(icao24);
 CREATE INDEX IF NOT EXISTS idx_adsb_messages_flight_plan ON adsb_messages(flight_plan_id);
 CREATE INDEX IF NOT EXISTS idx_adsb_messages_timestamp ON adsb_messages(timestamp);
+CREATE INDEX IF NOT EXISTS idx_adsb_messages_recv_icao24 ON adsb_messages_recv(icao24);
+CREATE INDEX IF NOT EXISTS idx_adsb_messages_recv_timestamp ON adsb_messages_recv(timestamp);
 CREATE INDEX IF NOT EXISTS idx_alerts_flight_plan ON alerts(flight_plan_id);
 CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts(severity);
