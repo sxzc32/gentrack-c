@@ -391,11 +391,11 @@ static struct MHD_Response *h_plan_start(int id, int *out_status)
     return ok_response(out_status, NULL);
 }
 
-/* 取消飞行计划 */
-static struct MHD_Response *h_plan_cancel(int id, int *out_status)
+/* 终止飞行计划 */
+static struct MHD_Response *h_plan_terminate(int id, int *out_status)
 {
     track_stop(id);
-    db_plan_update_status(id, "cancelled");
+    db_plan_update_status(id, "terminated");
     return ok_response(out_status, NULL);
 }
 
@@ -592,9 +592,9 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
             if (strcasecmp(method, "POST") == 0) return h_plan_create(st, conn, out_status);
         } else {
             /* 子路由优先匹配，避免被下方的 POST→h_plan_start 拦截 */
-            /* /api/plans/<id>/cancel */
-            if (strstr(url, "/cancel") && strcasecmp(method, "POST") == 0)
-                return h_plan_cancel(id, out_status);
+            /* /api/plans/<id>/terminate */
+            if (strstr(url, "/terminate") && strcasecmp(method, "POST") == 0)
+                return h_plan_terminate(id, out_status);
             /* /api/plans/<id>/stop */
             if (strstr(url, "/stop") && strcasecmp(method, "POST") == 0)
                 return h_plan_stop(id, out_status);

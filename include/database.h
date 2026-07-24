@@ -51,7 +51,7 @@ int db_aircraft_update(int id, const char *callsign, const char *aircraft_type,
 int db_aircraft_delete(int id);
 
 /* ---------- 飞行计划 ---------- */
-/* status: created / running / finished / cancelled */
+/* status: created / running / stopped / terminated / finished */
 int db_plan_create(const char *name, int aircraft_id, int route_id,
                    const char *start_time, int flight_altitude, int flight_speed,
                    int user_id, int *out_id);
