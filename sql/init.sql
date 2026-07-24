@@ -1,0 +1,96 @@
+-- gentrack 数据库初始化脚本
+-- 数据库: gentrack (PostgreSQL)
+
+-- 用户表
+CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    username VARCHAR(64) UNIQUE NOT NULL,
+    password VARCHAR(256) NOT NULL,
+    display_name VARCHAR(128),
+    email VARCHAR(128),
+    phone VARCHAR(32),
+    role VARCHAR(32) DEFAULT 'user',
+    created_at TIMESTAMP DEFAULT now(),
+    updated_at TIMESTAMP DEFAULT now()
+);
+
+-- 航线表
+CREATE TABLE IF NOT EXISTS routes (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(128) NOT NULL,
+    description TEXT,
+    waypoints JSON NOT NULL,
+    user_id INTEGER REFERENCES users(id),
+    created_at TIMESTAMP DEFAULT now(),
+    updated_at TIMESTAMP DEFAULT now()
+);
+
+-- 飞行器表
+CREATE TABLE IF NOT EXISTS aircrafts (
+    id SERIAL PRIMARY KEY,
+    icao24 VARCHAR(8) UNIQUE NOT NULL,
+    callsign VARCHAR(16),
+    aircraft_type VARCHAR(32),
+    registration VARCHAR(32),
+    max_altitude INTEGER DEFAULT 12000,
+    max_speed INTEGER DEFAULT 900,
+    user_id INTEGER REFERENCES users(id),
+    created_at TIMESTAMP DEFAULT now(),
+    updated_at TIMESTAMP DEFAULT now()
+);
+
+-- 飞行计划表
+CREATE TABLE IF NOT EXISTS flight_plans (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(128) NOT NULL,
+    aircraft_id INTEGER REFERENCES aircrafts(id),
+    route_id INTEGER REFERENCES routes(id),
+    start_time TIMESTAMP NOT NULL,
+    end_time TIMESTAMP,
+    status VARCHAR(32) DEFAULT 'created',
+    user_id INTEGER REFERENCES users(id),
+    created_at TIMESTAMP DEFAULT now(),
+    updated_at TIMESTAMP DEFAULT now()
+);
+
+-- ADSB报文表
+CREATE TABLE IF NOT EXISTS adsb_messages (
+    id SERIAL PRIMARY KEY,
+    flight_plan_id INTEGER REFERENCES flight_plans(id),
+    icao24 VARCHAR(8) NOT NULL,
+    callsign VARCHAR(16),
+    latitude DOUBLE PRECISION,
+    longitude DOUBLE PRECISION,
+    altitude DOUBLE PRECISION,
+    velocity DOUBLE PRECISION,
+    heading DOUBLE PRECISION,
+    vertical_rate DOUBLE PRECISION,
+    timestamp DOUBLE PRECISION NOT NULL,
+    raw_message TEXT,
+    direction VARCHAR(16) DEFAULT 'send',
+    created_at TIMESTAMP DEFAULT now()
+);
+
+-- 预警表
+CREATE TABLE IF NOT EXISTS alerts (
+    id SERIAL PRIMARY KEY,
+    flight_plan_id INTEGER REFERENCES flight_plans(id),
+    alert_type VARCHAR(64) NOT NULL,
+    severity VARCHAR(16) DEFAULT 'warning',
+    message TEXT NOT NULL,
+    latitude DOUBLE PRECISION,
+    longitude DOUBLE PRECISION,
+    altitude DOUBLE PRECISION,
+    created_at TIMESTAMP DEFAULT now()
+);
+
+-- 索引
+CREATE INDEX IF NOT EXISTS idx_routes_user ON routes(user_id);
+CREATE INDEX IF NOT EXISTS idx_aircrafts_user ON aircrafts(user_id);
+CREATE INDEX IF NOT EXISTS idx_flight_plans_user ON flight_plans(user_id);
+CREATE INDEX IF NOT EXISTS idx_flight_plans_status ON flight_plans(status);
+CREATE INDEX IF NOT EXISTS idx_adsb_messages_icao24 ON adsb_messages(icao24);
+CREATE INDEX IF NOT EXISTS idx_adsb_messages_flight_plan ON adsb_messages(flight_plan_id);
+CREATE INDEX IF NOT EXISTS idx_adsb_messages_timestamp ON adsb_messages(timestamp);
+CREATE INDEX IF NOT EXISTS idx_alerts_flight_plan ON alerts(flight_plan_id);
+CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts(severity);
