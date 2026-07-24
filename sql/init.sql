@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS adsb_messages (
     heading DOUBLE PRECISION,
     vertical_rate DOUBLE PRECISION,
     timestamp DOUBLE PRECISION NOT NULL,
-    raw_message TEXT,
+    raw_message BYTEA,
     direction VARCHAR(16) DEFAULT 'send',
     created_at TIMESTAMP DEFAULT now()
 );
@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS adsb_messages_recv (
     heading DOUBLE PRECISION,
     vertical_rate DOUBLE PRECISION,
     timestamp DOUBLE PRECISION NOT NULL,
-    raw_message TEXT,
+    raw_message BYTEA,
     created_at TIMESTAMP DEFAULT now()
 );
 

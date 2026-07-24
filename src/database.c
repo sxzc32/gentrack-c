@@ -622,7 +622,7 @@ int db_adsb_insert(int flight_plan_id, const char *icao24, const char *callsign,
     snprintf(sql, sizeof(sql),
              "INSERT INTO adsb_messages(flight_plan_id,icao24,callsign,latitude,longitude,"
              "altitude,velocity,heading,vertical_rate,timestamp,raw_message,direction) "
-             "VALUES(%s,'%s','%s',%.6f,%.6f,%.2f,%.2f,%.2f,%.2f,%.3f,'%s','%s')",
+             "VALUES(%s,'%s','%s',%.6f,%.6f,%.2f,%.2f,%.2f,%.2f,%.3f,decode('%s','hex'),'%s')",
              idbuf, e_ic, e_cs,
              lat, lon, alt, vel, heading, vrate, ts, e_raw, e_dir);
     free(e_ic); free(e_cs); free(e_raw); free(e_dir);
@@ -649,7 +649,7 @@ int db_adsb_insert_recv(const char *icao24, const char *callsign,
     snprintf(sql, sizeof(sql),
              "INSERT INTO adsb_messages_recv(icao24,callsign,latitude,longitude,"
              "altitude,velocity,heading,vertical_rate,timestamp,raw_message) "
-             "VALUES('%s','%s',%.6f,%.6f,%.2f,%.2f,%.2f,%.2f,%.3f,'%s')",
+             "VALUES('%s','%s',%.6f,%.6f,%.2f,%.2f,%.2f,%.2f,%.3f,decode('%s','hex'))",
              e_ic, e_cs,
              lat, lon, alt, vel, heading, vrate, ts, e_raw);
     free(e_ic); free(e_cs); free(e_raw);
@@ -668,7 +668,7 @@ char *db_adsb_list(int flight_plan_id, int limit)
     char sql[512];
     snprintf(sql, sizeof(sql),
              "SELECT id,icao24,callsign,latitude,longitude,altitude,velocity,heading,"
-             "vertical_rate,timestamp,raw_message,direction,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
+             "vertical_rate,timestamp,encode(raw_message,'hex'),direction,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
              "FROM adsb_messages WHERE flight_plan_id=%d ORDER BY timestamp DESC LIMIT %d",
              flight_plan_id, limit);
     DB_LOCK();
@@ -706,7 +706,7 @@ char *db_adsb_list_recent(int limit)
     char sql[512];
     snprintf(sql, sizeof(sql),
              "SELECT id,flight_plan_id,icao24,callsign,latitude,longitude,altitude,velocity,heading,"
-             "vertical_rate,timestamp,raw_message,direction,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
+             "vertical_rate,timestamp,encode(raw_message,'hex'),direction,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
              "FROM adsb_messages ORDER BY timestamp DESC LIMIT %d", limit);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
@@ -745,7 +745,7 @@ char *db_adsb_list_recv_recent(int limit)
     char sql[512];
     snprintf(sql, sizeof(sql),
              "SELECT id,icao24,callsign,latitude,longitude,altitude,velocity,heading,"
-             "vertical_rate,timestamp,raw_message,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
+             "vertical_rate,timestamp,encode(raw_message,'hex'),to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
              "FROM adsb_messages_recv ORDER BY timestamp DESC LIMIT %d", limit);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
