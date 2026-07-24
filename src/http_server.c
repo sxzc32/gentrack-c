@@ -342,13 +342,19 @@ static struct MHD_Response *h_plan_create(ConnState *st, struct MHD_Connection *
     const char *name = jstr(root, "name");
     int aircraft_id = jint(root, "aircraft_id", 0);
     int route_id    = jint(root, "route_id", 0);
+    int flight_alt  = jint(root, "flight_altitude", 3000);
+    int flight_spd  = jint(root, "flight_speed", 200);
     const char *st_ = jstr(root, "start_time");
     if (!name || !st_ || aircraft_id <= 0) {
         cJSON_Delete(root);
         return err_response(400, 400, "name/aircraft_id/start_time 不能为空", out_status);
     }
+    if (flight_alt <= 0 || flight_spd <= 0) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "飞行高度和速度必须大于 0", out_status);
+    }
     int id = 0;
-    int rc = db_plan_create(name, aircraft_id, route_id, st_, uid, &id);
+    int rc = db_plan_create(name, aircraft_id, route_id, st_, flight_alt, flight_spd, uid, &id);
     cJSON_Delete(root);
     if (rc != 0) return err_response(500, 500, "创建失败", out_status);
     cJSON *data = cJSON_CreateObject();
@@ -590,7 +596,7 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
 
 /* ---------- libmicrohttpd 回调 ---------- */
 
-static enum MHD_Result ahc(void *cls, struct MHD_Connection *conn,
+static int ahc(void *cls, struct MHD_Connection *conn,
                const char *url, const char *method, const char *version,
                const char *upload_data, size_t *upload_data_size,
                void **con_cls)
@@ -609,7 +615,7 @@ static enum MHD_Result ahc(void *cls, struct MHD_Connection *conn,
             *upload_data_size = 0;
             int status = 0;
             struct MHD_Response *r = err_response(413, 413, "请求体过大", &status);
-            enum MHD_Result rc = MHD_queue_response(conn, status, r);
+            int rc = MHD_queue_response(conn, status, r);
             MHD_destroy_response(r);
             return rc;
         }
@@ -623,7 +629,7 @@ static enum MHD_Result ahc(void *cls, struct MHD_Connection *conn,
     if (!resp) {
         resp = err_response(500, 500, "内部错误", &status);
     }
-    enum MHD_Result rc = MHD_queue_response(conn, status, resp);
+    int rc = MHD_queue_response(conn, status, resp);
     MHD_destroy_response(resp);
 
     /* 释放连接状态 */

@@ -102,7 +102,8 @@ typedef struct {
     int n_wp;
     char icao24[16];
     char callsign[32];
-    int  max_speed;   /* km/h */
+    int  flight_altitude; /* 飞行计划指定高度(米) */
+    int  flight_speed;    /* 飞行计划指定速度(m/s) */
 } TrackCtx;
 
 static void *track_thread(void *arg)
@@ -119,8 +120,10 @@ static void *track_thread(void *arg)
     db_plan_update_status(plan_id, "running");
 
     double interval_s = g_config.track_interval_ms / 1000.0;
-    /* max_speed 单位 km/h -> m/s */
-    double speed_ms = ctx->max_speed > 0 ? ctx->max_speed / 3.6 : 200.0;
+    /* 使用飞行计划指定的速度(m/s)，不再用飞行器最大速度 */
+    double speed_ms = ctx->flight_speed > 0 ? (double)ctx->flight_speed : 200.0;
+    /* 使用飞行计划指定的高度(米)覆盖航点默认高度 */
+    double flight_alt = ctx->flight_altitude > 0 ? (double)ctx->flight_altitude : 3000.0;
 
     if (ctx->n_wp < 2) {
         /* 单点：原地生成一个点 */
@@ -130,8 +133,8 @@ static void *track_thread(void *arg)
         snprintf(m.callsign, sizeof(m.callsign), "%s", ctx->callsign);
         m.lat = ctx->wps[0].lat;
         m.lon = ctx->wps[0].lon;
-        m.alt = ctx->wps[0].alt;
-        m.vel = ctx->max_speed;
+        m.alt = flight_alt;
+        m.vel = speed_ms;
         m.heading = 0;
         m.vrate = 0;
         m.ts = (double)time(NULL);
@@ -163,7 +166,8 @@ static void *track_thread(void *arg)
                 double f = (double)s / steps;
                 double lat, lon;
                 gc_interpolate(a->lat, a->lon, b->lat, b->lon, f, &lat, &lon);
-                double alt = a->alt + (b->alt - a->alt) * f;
+                /* 使用飞行计划指定高度，而非航点默认高度 */
+                double alt = flight_alt;
 
                 AdsbMessage m = {0};
                 m.flight_plan_id = plan_id;
@@ -172,7 +176,7 @@ static void *track_thread(void *arg)
                 m.lat = lat;
                 m.lon = lon;
                 m.alt = alt;
-                m.vel = ctx->max_speed;
+                m.vel = speed_ms;
                 m.heading = hdg;
                 m.vrate = 0;
                 m.ts = (double)time(NULL);
@@ -221,9 +225,11 @@ int track_start(int flight_plan_id)
 {
     char icao24[16] = {0}, callsign[32] = {0}, wps_json[8192] = {0};
     int max_speed = 0, max_alt = 0;
+    int flight_altitude = 0, flight_speed = 0;
     if (db_plan_get_detail(flight_plan_id, icao24, sizeof(icao24),
                            callsign, sizeof(callsign),
                            &max_speed, &max_alt,
+                           &flight_altitude, &flight_speed,
                            wps_json, sizeof(wps_json)) != 0) {
         return -1;
     }
@@ -231,7 +237,8 @@ int track_start(int flight_plan_id)
     ctx->plan_id = flight_plan_id;
     snprintf(ctx->icao24, sizeof(ctx->icao24), "%s", icao24);
     snprintf(ctx->callsign, sizeof(ctx->callsign), "%s", callsign);
-    ctx->max_speed = max_speed;
+    ctx->flight_altitude = flight_altitude > 0 ? flight_altitude : 3000;
+    ctx->flight_speed    = flight_speed > 0 ? flight_speed : 200;
     ctx->n_wp = parse_waypoints(wps_json, ctx->wps, MAX_WAYPOINTS);
     if (ctx->n_wp == 0) {
         /* 无航线，用默认点（哈尔滨附近） */

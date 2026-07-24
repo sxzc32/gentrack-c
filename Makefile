@@ -14,11 +14,12 @@ INCLUDES += -I$(HIREDIS_DIR)/inc
 INCLUDES += -I/usr/include
 
 LDFLAGS = -L$(MHD_PREFIX)/lib -L/usr/local/lib -L/usr/lib/x86_64-linux-gnu
+LDFLAGS += -L/usr/lib/x86_64-linux-gnu/cjson
 LDFLAGS += -L$(PG_PREFIX)/lib
 LDFLAGS += -L$(MOSQ_PREFIX)/lib
 LDFLAGS += -L$(HIREDIS_DIR)/lib
 
-LIBS = -lmicrohttpd -lpq -lhiredis -lmosquitto -lwebsockets -lssl -lcrypto -lcjson -lm -lpthread
+LIBS = -lmicrohttpd -lpq -lhiredis -lmosquitto -lssl -lcrypto -lcjson -lm -lpthread
 
 SRC_DIR = src
 OBJ_DIR = obj

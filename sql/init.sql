@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS flight_plans (
     start_time TIMESTAMP NOT NULL,
     end_time TIMESTAMP,
     status VARCHAR(32) DEFAULT 'created',
+    flight_altitude INTEGER DEFAULT 3000,   -- 飞行高度(米)，不超过飞行器最大高度
+    flight_speed INTEGER DEFAULT 200,       -- 飞行速度(m/s)，不超过飞行器最大速度
     user_id INTEGER REFERENCES users(id),
     created_at TIMESTAMP DEFAULT now(),
     updated_at TIMESTAMP DEFAULT now()

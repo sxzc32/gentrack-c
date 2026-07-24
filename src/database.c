@@ -437,16 +437,18 @@ int db_aircraft_delete(int id)
 /* ============================ 飞行计划 ============================ */
 
 int db_plan_create(const char *name, int aircraft_id, int route_id,
-                   const char *start_time, int user_id, int *out_id)
+                   const char *start_time, int flight_altitude, int flight_speed,
+                   int user_id, int *out_id)
 {
     if (!g_conn) return -1;
     char *e_name = esc(name);
     char *e_st   = esc(start_time);
     char sql[1024];
     snprintf(sql, sizeof(sql),
-             "INSERT INTO flight_plans(name,aircraft_id,route_id,start_time,status,user_id) "
-             "VALUES('%s',%d,%d,'%s','created',%d) RETURNING id",
-             e_name, aircraft_id, route_id, e_st, user_id);
+             "INSERT INTO flight_plans(name,aircraft_id,route_id,start_time,status,"
+             "flight_altitude,flight_speed,user_id) "
+             "VALUES('%s',%d,%d,'%s','created',%d,%d,%d) RETURNING id",
+             e_name, aircraft_id, route_id, e_st, flight_altitude, flight_speed, user_id);
     free(e_name); free(e_st);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
@@ -483,7 +485,8 @@ char *db_plan_list(int user_id)
     snprintf(sql, sizeof(sql),
              "SELECT p.id,p.name,p.aircraft_id,p.route_id,"
              "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
-             "to_char(p.end_time,'YYYY-MM-DD HH24:MI:SS'),p.status "
+             "to_char(p.end_time,'YYYY-MM-DD HH24:MI:SS'),p.status,"
+             "p.flight_altitude,p.flight_speed "
              "FROM flight_plans p WHERE p.user_id=%d ORDER BY p.id DESC", user_id);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
@@ -497,9 +500,11 @@ char *db_plan_list(int user_id)
             const char *et = PQgetisnull(r,i,5) ? "null" : PQgetvalue(r,i,5);
             int m = snprintf(buf, sizeof(buf),
                 "%s{\"id\":%s,\"name\":\"%s\",\"aircraft_id\":%s,\"route_id\":%s,"
-                "\"start_time\":\"%s\",\"end_time\":\"%s\",\"status\":\"%s\"}",
+                "\"start_time\":\"%s\",\"end_time\":\"%s\",\"status\":\"%s\","
+                "\"flight_altitude\":%s,\"flight_speed\":%s}",
                 i ? "," : "", PQgetvalue(r,i,0), PQgetvalue(r,i,1), PQgetvalue(r,i,2),
-                PQgetvalue(r,i,3), PQgetvalue(r,i,4), et, PQgetvalue(r,i,6));
+                PQgetvalue(r,i,3), PQgetvalue(r,i,4), et, PQgetvalue(r,i,6),
+                PQgetvalue(r,i,7), PQgetvalue(r,i,8));
             while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
             memcpy(out+off, buf, m); off += m;
         }
@@ -517,7 +522,8 @@ char *db_plan_get(int id)
     snprintf(sql, sizeof(sql),
              "SELECT p.id,p.name,p.aircraft_id,p.route_id,"
              "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
-             "to_char(p.end_time,'YYYY-MM-DD HH24:MI:SS'),p.status "
+             "to_char(p.end_time,'YYYY-MM-DD HH24:MI:SS'),p.status,"
+             "p.flight_altitude,p.flight_speed "
              "FROM flight_plans p WHERE p.id=%d", id);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
@@ -527,9 +533,11 @@ char *db_plan_get(int id)
         const char *et = PQgetisnull(r,0,5) ? "null" : PQgetvalue(r,0,5);
         snprintf(out, 1024,
                  "{\"id\":%s,\"name\":\"%s\",\"aircraft_id\":%s,\"route_id\":%s,"
-                 "\"start_time\":\"%s\",\"end_time\":\"%s\",\"status\":\"%s\"}",
+                 "\"start_time\":\"%s\",\"end_time\":\"%s\",\"status\":\"%s\","
+                 "\"flight_altitude\":%s,\"flight_speed\":%s}",
                  PQgetvalue(r,0,0), PQgetvalue(r,0,1), PQgetvalue(r,0,2),
-                 PQgetvalue(r,0,3), PQgetvalue(r,0,4), et, PQgetvalue(r,0,6));
+                 PQgetvalue(r,0,3), PQgetvalue(r,0,4), et, PQgetvalue(r,0,6),
+                 PQgetvalue(r,0,7), PQgetvalue(r,0,8));
     }
     PQclear(r);
     DB_UNLOCK();
@@ -539,12 +547,14 @@ char *db_plan_get(int id)
 int db_plan_get_detail(int plan_id, char *out_icao24, size_t s1,
                        char *out_callsign, size_t s2,
                        int *out_max_speed, int *out_max_alt,
+                       int *out_flight_altitude, int *out_flight_speed,
                        char *out_waypoints, size_t s3)
 {
     if (!g_conn) return -1;
     char sql[512];
     snprintf(sql, sizeof(sql),
-             "SELECT a.icao24,a.callsign,a.max_speed,a.max_altitude,r.waypoints::text "
+             "SELECT a.icao24,a.callsign,a.max_speed,a.max_altitude,"
+             "p.flight_altitude,p.flight_speed,r.waypoints::text "
              "FROM flight_plans p JOIN aircrafts a ON a.id=p.aircraft_id "
              "LEFT JOIN routes r ON r.id=p.route_id WHERE p.id=%d", plan_id);
     DB_LOCK();
@@ -555,7 +565,9 @@ int db_plan_get_detail(int plan_id, char *out_icao24, size_t s1,
         if (out_callsign) snprintf(out_callsign, s2, "%s", PQgetvalue(r,0,1));
         if (out_max_speed) *out_max_speed = atoi(PQgetvalue(r,0,2));
         if (out_max_alt)   *out_max_alt   = atoi(PQgetvalue(r,0,3));
-        if (out_waypoints) snprintf(out_waypoints, s3, "%s", PQgetisnull(r,0,4) ? "[]" : PQgetvalue(r,0,4));
+        if (out_flight_altitude) *out_flight_altitude = atoi(PQgetvalue(r,0,4));
+        if (out_flight_speed)    *out_flight_speed    = atoi(PQgetvalue(r,0,5));
+        if (out_waypoints) snprintf(out_waypoints, s3, "%s", PQgetisnull(r,0,6) ? "[]" : PQgetvalue(r,0,6));
         ret = 0;
     }
     PQclear(r);

@@ -51,7 +51,8 @@ int db_aircraft_delete(int id);
 /* ---------- 飞行计划 ---------- */
 /* status: created / running / finished / cancelled */
 int db_plan_create(const char *name, int aircraft_id, int route_id,
-                   const char *start_time, int user_id, int *out_id);
+                   const char *start_time, int flight_altitude, int flight_speed,
+                   int user_id, int *out_id);
 int db_plan_update_status(int id, const char *status);
 char *db_plan_list(int user_id);
 char *db_plan_get(int id);
@@ -59,6 +60,7 @@ char *db_plan_get(int id);
 int db_plan_get_detail(int plan_id, char *out_icao24, size_t s1,
                        char *out_callsign, size_t s2,
                        int *out_max_speed, int *out_max_alt,
+                       int *out_flight_altitude, int *out_flight_speed,
                        char *out_waypoints, size_t s3);
 int db_plan_delete(int id);
 
