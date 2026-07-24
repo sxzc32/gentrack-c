@@ -214,9 +214,15 @@ char *db_route_list(int user_id)
 {
     if (!g_conn) return NULL;
     char sql[256];
-    snprintf(sql, sizeof(sql),
-             "SELECT id,name,description,waypoints::text,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
-             "FROM routes WHERE user_id=%d ORDER BY id DESC", user_id);
+    if (user_id > 0) {
+        snprintf(sql, sizeof(sql),
+                 "SELECT id,name,description,waypoints::text,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
+                 "FROM routes WHERE user_id=%d ORDER BY id DESC", user_id);
+    } else {
+        snprintf(sql, sizeof(sql),
+                 "SELECT id,name,description,waypoints::text,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
+                 "FROM routes ORDER BY id DESC");
+    }
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
     char *out = NULL;
@@ -482,12 +488,21 @@ char *db_plan_list(int user_id)
 {
     if (!g_conn) return NULL;
     char sql[512];
-    snprintf(sql, sizeof(sql),
-             "SELECT p.id,p.name,p.aircraft_id,p.route_id,"
-             "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
-             "to_char(p.end_time,'YYYY-MM-DD HH24:MI:SS'),p.status,"
-             "p.flight_altitude,p.flight_speed "
-             "FROM flight_plans p WHERE p.user_id=%d ORDER BY p.id DESC", user_id);
+    if (user_id > 0) {
+        snprintf(sql, sizeof(sql),
+                 "SELECT p.id,p.name,p.aircraft_id,p.route_id,"
+                 "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
+                 "to_char(p.end_time,'YYYY-MM-DD HH24:MI:SS'),p.status,"
+                 "p.flight_altitude,p.flight_speed "
+                 "FROM flight_plans p WHERE p.user_id=%d ORDER BY p.id DESC", user_id);
+    } else {
+        snprintf(sql, sizeof(sql),
+                 "SELECT p.id,p.name,p.aircraft_id,p.route_id,"
+                 "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
+                 "to_char(p.end_time,'YYYY-MM-DD HH24:MI:SS'),p.status,"
+                 "p.flight_altitude,p.flight_speed "
+                 "FROM flight_plans p ORDER BY p.id DESC");
+    }
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
     char *out = NULL;
@@ -690,7 +705,7 @@ char *db_adsb_list_recent(int limit)
     if (!g_conn) return NULL;
     char sql[512];
     snprintf(sql, sizeof(sql),
-             "SELECT id,icao24,callsign,latitude,longitude,altitude,velocity,heading,"
+             "SELECT id,flight_plan_id,icao24,callsign,latitude,longitude,altitude,velocity,heading,"
              "vertical_rate,timestamp,raw_message,direction,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
              "FROM adsb_messages ORDER BY timestamp DESC LIMIT %d", limit);
     DB_LOCK();
@@ -701,16 +716,17 @@ char *db_adsb_list_recent(int limit)
         size_t cap = 8192; out = malloc(cap); size_t off = 0;
         off += snprintf(out+off, cap-off, "[");
         for (int i = 0; i < n; i++) {
-            char *e_raw = esc(PQgetvalue(r,i,10));
+            char *e_raw = esc(PQgetvalue(r,i,11));
+            const char *pid = PQgetisnull(r,i,1) ? "0" : PQgetvalue(r,i,1);
             char buf[1024];
             int m = snprintf(buf, sizeof(buf),
-                "%s{\"id\":%s,\"icao24\":\"%s\",\"callsign\":\"%s\",\"lat\":%s,\"lon\":%s,"
+                "%s{\"id\":%s,\"plan_id\":%s,\"icao24\":\"%s\",\"callsign\":\"%s\",\"lat\":%s,\"lon\":%s,"
                 "\"alt\":%s,\"vel\":%s,\"heading\":%s,\"vrate\":%s,\"ts\":%s,"
                 "\"raw_message\":\"%s\",\"direction\":\"%s\",\"created_at\":\"%s\"}",
-                i ? "," : "", PQgetvalue(r,i,0), PQgetvalue(r,i,1), PQgetvalue(r,i,2),
-                PQgetvalue(r,i,3), PQgetvalue(r,i,4), PQgetvalue(r,i,5), PQgetvalue(r,i,6),
-                PQgetvalue(r,i,7), PQgetvalue(r,i,8), PQgetvalue(r,i,9),
-                e_raw, PQgetvalue(r,i,11), PQgetvalue(r,i,12));
+                i ? "," : "", PQgetvalue(r,i,0), pid, PQgetvalue(r,i,2), PQgetvalue(r,i,3),
+                PQgetvalue(r,i,4), PQgetvalue(r,i,5), PQgetvalue(r,i,6), PQgetvalue(r,i,7),
+                PQgetvalue(r,i,8), PQgetvalue(r,i,9), PQgetvalue(r,i,10),
+                e_raw, PQgetvalue(r,i,12), PQgetvalue(r,i,13));
             free(e_raw);
             while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
             memcpy(out+off, buf, m); off += m;

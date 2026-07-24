@@ -261,7 +261,9 @@ static struct MHD_Response *h_route_list(struct MHD_Connection *conn, int *out_s
     struct MHD_Response *resp = NULL;
     int uid = require_auth(conn, &resp, out_status);
     if (uid == 0) return resp;
-    char *s = db_route_list(uid);
+    const char *all = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "all");
+    int query_uid = (all && strcmp(all, "1") == 0) ? 0 : uid;
+    char *s = db_route_list(query_uid);
     if (!s) s = strdup("[]");
     cJSON *data = cJSON_Parse(s);
     free(s);
@@ -367,7 +369,10 @@ static struct MHD_Response *h_plan_list(struct MHD_Connection *conn, int *out_st
     struct MHD_Response *resp = NULL;
     int uid = require_auth(conn, &resp, out_status);
     if (uid == 0) return resp;
-    char *s = db_plan_list(uid);
+    /* ?all=1 返回所有用户的计划（用于航迹监视） */
+    const char *all = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "all");
+    int query_uid = (all && strcmp(all, "1") == 0) ? 0 : uid;
+    char *s = db_plan_list(query_uid);
     if (!s) s = strdup("[]");
     cJSON *data = cJSON_Parse(s);
     free(s);
