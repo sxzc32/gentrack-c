@@ -16,7 +16,7 @@ static struct mosquitto *g_mosq = NULL;
 static MqttConfig g_cfg;
 static int g_connected = 0;
 
-/* 收到消息回调：解析 ADSB 报文，持久化并广播给前端 */
+/* 收到消息回调：解析 CAT21 v2.6 二进制(hex)报文，持久化并广播给前端 */
 static void on_message(struct mosquitto *m, void *ud, const struct mosquitto_message *msg)
 {
     (void)m; (void)ud;
@@ -25,15 +25,14 @@ static void on_message(struct mosquitto *m, void *ud, const struct mosquitto_mes
     memcpy(text, msg->payload, msg->payloadlen);
     text[msg->payloadlen] = '\0';
 
+    /* 尝试按 CAT21 v2.6 hex 解析 */
     AdsbMessage am = {0};
-    int rc = adsb_from_asterix(text, &am);
+    int rc = cat21_from_hex(text, &am);
     if (rc == 0) {
-        /* 解析成功：持久化（direction=recv）并推送给前端 */
-        char *json = adsb_encode(&am);
+        /* 解析成功：持久化原始 CAT21 hex（direction=recv）并广播给前端 */
         db_adsb_insert(0, am.icao24, am.callsign, am.lat, am.lon, am.alt,
                        am.vel, am.heading, am.vrate, am.ts, text, "recv");
-        websocket_broadcast(json);
-        free(json);
+        websocket_broadcast(text);
 
         /* 简单预警：高度低于 150m 视为低空告警 */
         if (am.alt < 150.0) {
@@ -43,17 +42,8 @@ static void on_message(struct mosquitto *m, void *ud, const struct mosquitto_mes
             db_alert_create(0, "low_altitude", "warning", alert_msg,
                             am.lat, am.lon, am.alt);
         }
-    } else {
-        /* 非标准 Asterix，尝试当 JSON 解析 */
-        AdsbMessage am2 = {0};
-        if (adsb_decode(text, &am2) == 0) {
-            char *json = adsb_encode(&am2);
-            db_adsb_insert(0, am2.icao24, am2.callsign, am2.lat, am2.lon, am2.alt,
-                           am2.vel, am2.heading, am2.vrate, am2.ts, text, "recv");
-            websocket_broadcast(json);
-            free(json);
-        }
     }
+    /* 解析失败则忽略（仅保留 CAT21 v2.6 规范报文） */
     free(text);
 }
 
@@ -108,11 +98,11 @@ int mqtt_init(const MqttConfig *cfg)
     return 0;
 }
 
-int mqtt_publish(const char *asterix_text)
+int mqtt_publish(const char *cat21_hex)
 {
     if (!g_mosq || !g_connected) return -1;
     return mosquitto_publish(g_mosq, NULL, g_cfg.topic,
-                             (int)strlen(asterix_text), asterix_text, 0, false);
+                             (int)strlen(cat21_hex), cat21_hex, 0, false);
 }
 
 void mqtt_stop(void)

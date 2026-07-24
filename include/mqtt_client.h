@@ -7,8 +7,8 @@
 /* 初始化 MQTT 客户端并订阅主题 */
 int  mqtt_init(const MqttConfig *cfg);
 
-/* 发布一条 ADSB Asterix 文本消息 */
-int  mqtt_publish(const char *asterix_text);
+/* 发布一条 CAT21 v2.6 二进制报文(hex 字符串) */
+int  mqtt_publish(const char *cat21_hex);
 
 /* 停止并清理 */
 void mqtt_stop(void);

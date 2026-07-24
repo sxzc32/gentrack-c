@@ -626,7 +626,7 @@ char *db_adsb_list(int flight_plan_id, int limit)
     char sql[512];
     snprintf(sql, sizeof(sql),
              "SELECT id,icao24,callsign,latitude,longitude,altitude,velocity,heading,"
-             "vertical_rate,timestamp,direction,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
+             "vertical_rate,timestamp,raw_message,direction,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
              "FROM adsb_messages WHERE flight_plan_id=%d ORDER BY timestamp DESC LIMIT %d",
              flight_plan_id, limit);
     DB_LOCK();
@@ -637,15 +637,17 @@ char *db_adsb_list(int flight_plan_id, int limit)
         size_t cap = 8192; out = malloc(cap); size_t off = 0;
         off += snprintf(out+off, cap-off, "[");
         for (int i = 0; i < n; i++) {
-            char buf[512];
+            char *e_raw = esc(PQgetvalue(r,i,10));
+            char buf[1024];
             int m = snprintf(buf, sizeof(buf),
                 "%s{\"id\":%s,\"icao24\":\"%s\",\"callsign\":\"%s\",\"lat\":%s,\"lon\":%s,"
                 "\"alt\":%s,\"vel\":%s,\"heading\":%s,\"vrate\":%s,\"ts\":%s,"
-                "\"direction\":\"%s\",\"created_at\":\"%s\"}",
+                "\"raw_message\":\"%s\",\"direction\":\"%s\",\"created_at\":\"%s\"}",
                 i ? "," : "", PQgetvalue(r,i,0), PQgetvalue(r,i,1), PQgetvalue(r,i,2),
                 PQgetvalue(r,i,3), PQgetvalue(r,i,4), PQgetvalue(r,i,5), PQgetvalue(r,i,6),
                 PQgetvalue(r,i,7), PQgetvalue(r,i,8), PQgetvalue(r,i,9),
-                PQgetvalue(r,i,10), PQgetvalue(r,i,11));
+                e_raw, PQgetvalue(r,i,11), PQgetvalue(r,i,12));
+            free(e_raw);
             while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
             memcpy(out+off, buf, m); off += m;
         }
@@ -662,7 +664,7 @@ char *db_adsb_list_recent(int limit)
     char sql[512];
     snprintf(sql, sizeof(sql),
              "SELECT id,icao24,callsign,latitude,longitude,altitude,velocity,heading,"
-             "vertical_rate,timestamp,direction,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
+             "vertical_rate,timestamp,raw_message,direction,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
              "FROM adsb_messages ORDER BY timestamp DESC LIMIT %d", limit);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
@@ -672,15 +674,17 @@ char *db_adsb_list_recent(int limit)
         size_t cap = 8192; out = malloc(cap); size_t off = 0;
         off += snprintf(out+off, cap-off, "[");
         for (int i = 0; i < n; i++) {
-            char buf[512];
+            char *e_raw = esc(PQgetvalue(r,i,10));
+            char buf[1024];
             int m = snprintf(buf, sizeof(buf),
                 "%s{\"id\":%s,\"icao24\":\"%s\",\"callsign\":\"%s\",\"lat\":%s,\"lon\":%s,"
                 "\"alt\":%s,\"vel\":%s,\"heading\":%s,\"vrate\":%s,\"ts\":%s,"
-                "\"direction\":\"%s\",\"created_at\":\"%s\"}",
+                "\"raw_message\":\"%s\",\"direction\":\"%s\",\"created_at\":\"%s\"}",
                 i ? "," : "", PQgetvalue(r,i,0), PQgetvalue(r,i,1), PQgetvalue(r,i,2),
                 PQgetvalue(r,i,3), PQgetvalue(r,i,4), PQgetvalue(r,i,5), PQgetvalue(r,i,6),
                 PQgetvalue(r,i,7), PQgetvalue(r,i,8), PQgetvalue(r,i,9),
-                PQgetvalue(r,i,10), PQgetvalue(r,i,11));
+                e_raw, PQgetvalue(r,i,11), PQgetvalue(r,i,12));
+            free(e_raw);
             while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
             memcpy(out+off, buf, m); off += m;
         }

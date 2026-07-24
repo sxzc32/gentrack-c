@@ -138,13 +138,14 @@ static void *track_thread(void *arg)
         m.heading = 0;
         m.vrate = 0;
         m.ts = (double)time(NULL);
-        char *json = adsb_encode(&m);
-        char *ast  = adsb_to_asterix(&m);
+        /* CAT21 v2.6 二进制报文: 编码为 hex, 存入 DB 原始报文字段,
+         * 通过 MQTT 和 WebSocket 广播原始 hex, 不再生成 JSON */
+        char *hex = cat21_to_hex(&m);
         db_adsb_insert(plan_id, m.icao24, m.callsign, m.lat, m.lon, m.alt,
-                       m.vel, m.heading, m.vrate, m.ts, ast, "send");
-        mqtt_publish(ast);
-        websocket_broadcast(json);
-        free(json); free(ast);
+                       m.vel, m.heading, m.vrate, m.ts, hex, "send");
+        mqtt_publish(hex);
+        websocket_broadcast(hex);
+        free(hex);
     } else {
         /* 逐段插值 */
         for (int seg = 0; seg < ctx->n_wp - 1; seg++) {
@@ -181,13 +182,14 @@ static void *track_thread(void *arg)
                 m.vrate = 0;
                 m.ts = (double)time(NULL);
 
-                char *json = adsb_encode(&m);
-                char *ast  = adsb_to_asterix(&m);
+                /* CAT21 v2.6 二进制报文: 编码为 hex, 存入 DB 原始报文字段,
+                 * 通过 MQTT 和 WebSocket 广播原始 hex, 不再生成 JSON */
+                char *hex = cat21_to_hex(&m);
                 db_adsb_insert(plan_id, m.icao24, m.callsign, m.lat, m.lon, m.alt,
-                               m.vel, m.heading, m.vrate, m.ts, ast, "send");
-                mqtt_publish(ast);
-                websocket_broadcast(json);
-                free(json); free(ast);
+                               m.vel, m.heading, m.vrate, m.ts, hex, "send");
+                mqtt_publish(hex);
+                websocket_broadcast(hex);
+                free(hex);
 
                 /* 低空预警 */
                 if (alt < 150.0) {

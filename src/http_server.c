@@ -426,14 +426,14 @@ static struct MHD_Response *h_adsb_send(ConnState *st, int *out_status)
     else m.ts = (double)time(NULL);
     cJSON_Delete(root);
 
-    char *json = adsb_encode(&m);
-    char *ast  = adsb_to_asterix(&m);
+    /* CAT21 v2.6 二进制报文: 编码为 hex, 存入 DB, 通过 MQTT 和 WebSocket 广播 */
+    char *hex = cat21_to_hex(&m);
     db_adsb_insert(m.flight_plan_id, m.icao24, m.callsign, m.lat, m.lon, m.alt,
-                   m.vel, m.heading, m.vrate, m.ts, ast, "send");
-    /* 触发 MQTT 与 WebSocket 推送 */
-    mqtt_publish(ast);
-    websocket_broadcast(json);
-    free(json); free(ast);
+                   m.vel, m.heading, m.vrate, m.ts, hex, "send");
+    /* 触发 MQTT 与 WebSocket 推送原始 CAT21 二进制报文 */
+    mqtt_publish(hex);
+    websocket_broadcast(hex);
+    free(hex);
 
     /* 低空预警：高度低于 150m 触发 */
     if (m.alt < 150.0) {
