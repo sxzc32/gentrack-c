@@ -82,6 +82,7 @@ int main(void)
     printf("  POST   /api/plans/<id>            启动飞行计划(生成航迹)\n");
     printf("  DELETE /api/plans/<id>            删除飞行计划\n");
     printf("  POST   /api/plans/<id>/cancel     取消飞行计划\n");
+    printf("  POST   /api/plans/<id>/stop       停止飞行计划(终止航迹)\n");
     printf("  GET    /api/adsb                  最近ADSB报文\n");
     printf("  GET    /api/adsb/<plan_id>        某计划ADSB报文\n");
     printf("  POST   /api/adsb                  手动发送ADSB报文\n");

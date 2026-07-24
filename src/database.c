@@ -352,9 +352,15 @@ char *db_aircraft_list(int user_id)
 {
     if (!g_conn) return NULL;
     char sql[256];
-    snprintf(sql, sizeof(sql),
-             "SELECT id,icao24,callsign,aircraft_type,aircraft_category,registration,max_altitude,max_speed "
-             "FROM aircrafts WHERE user_id=%d ORDER BY id DESC", user_id);
+    if (user_id > 0) {
+        snprintf(sql, sizeof(sql),
+                 "SELECT id,icao24,callsign,aircraft_type,aircraft_category,registration,max_altitude,max_speed "
+                 "FROM aircrafts WHERE user_id=%d ORDER BY id ASC", user_id);
+    } else {
+        snprintf(sql, sizeof(sql),
+                 "SELECT id,icao24,callsign,aircraft_type,aircraft_category,registration,max_altitude,max_speed "
+                 "FROM aircrafts ORDER BY id ASC");
+    }
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
     char *out = NULL;

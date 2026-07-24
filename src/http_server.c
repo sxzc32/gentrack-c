@@ -314,7 +314,10 @@ static struct MHD_Response *h_aircraft_list(struct MHD_Connection *conn, int *ou
     struct MHD_Response *resp = NULL;
     int uid = require_auth(conn, &resp, out_status);
     if (uid == 0) return resp;
-    char *s = db_aircraft_list(uid);
+    /* ?all=1 返回所有用户的飞行器（用于航迹监视/飞行计划名称解析） */
+    const char *all = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "all");
+    int query_uid = (all && strcmp(all, "1") == 0) ? 0 : uid;
+    char *s = db_aircraft_list(query_uid);
     if (!s) s = strdup("[]");
     cJSON *data = cJSON_Parse(s);
     free(s);
@@ -393,6 +396,14 @@ static struct MHD_Response *h_plan_cancel(int id, int *out_status)
 {
     track_stop(id);
     db_plan_update_status(id, "cancelled");
+    return ok_response(out_status, NULL);
+}
+
+/* 停止飞行计划（终止运行中的航迹生成） */
+static struct MHD_Response *h_plan_stop(int id, int *out_status)
+{
+    track_stop(id);
+    db_plan_update_status(id, "stopped");
     return ok_response(out_status, NULL);
 }
 
@@ -580,6 +591,13 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
             if (strcasecmp(method, "GET") == 0)  return h_plan_list(conn, out_status);
             if (strcasecmp(method, "POST") == 0) return h_plan_create(st, conn, out_status);
         } else {
+            /* 子路由优先匹配，避免被下方的 POST→h_plan_start 拦截 */
+            /* /api/plans/<id>/cancel */
+            if (strstr(url, "/cancel") && strcasecmp(method, "POST") == 0)
+                return h_plan_cancel(id, out_status);
+            /* /api/plans/<id>/stop */
+            if (strstr(url, "/stop") && strcasecmp(method, "POST") == 0)
+                return h_plan_stop(id, out_status);
             if (strcasecmp(method, "GET") == 0) {
                 char *s = db_plan_get(id);
                 if (!s) return err_response(404, 404, "飞行计划不存在", out_status);
@@ -592,9 +610,6 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
                 db_plan_delete(id);
                 return ok_response(out_status, NULL);
             }
-            /* /api/plans/<id>/cancel */
-            const char *sub = strstr(url, "/cancel");
-            if (sub && strcasecmp(method, "POST") == 0) return h_plan_cancel(id, out_status);
         }
     }
 

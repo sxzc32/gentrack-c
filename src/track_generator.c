@@ -213,11 +213,18 @@ static void *track_thread(void *arg)
     }
 
 done:
-    db_plan_update_status(plan_id, "finished");
+    /* 仅自然结束(循环跑完)时标记 finished；
+     * 若被外部 track_stop() 提前置 0，则保留调用方设置的状态(stopped/cancelled)，
+     * 避免覆盖。读取 g_running 判断是否为自然结束。 */
     pthread_mutex_lock(&g_mtx);
+    int was_running = (plan_id < (int)(sizeof(g_running)/sizeof(g_running[0])))
+                      ? g_running[plan_id] : 0;
     if (plan_id < (int)(sizeof(g_running)/sizeof(g_running[0])))
         g_running[plan_id] = 0;
     pthread_mutex_unlock(&g_mtx);
+    if (was_running) {
+        db_plan_update_status(plan_id, "finished");
+    }
 
     free(ctx);
     return NULL;
