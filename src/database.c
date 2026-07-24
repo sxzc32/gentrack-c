@@ -315,20 +315,23 @@ int db_route_delete(int id)
 /* ============================ 飞行器 ============================ */
 
 int db_aircraft_create(const char *icao24, const char *callsign,
-                       const char *aircraft_type, const char *registration,
+                       const char *aircraft_type, const char *aircraft_category,
+                       const char *registration,
                        int max_altitude, int max_speed, int user_id, int *out_id)
 {
     if (!g_conn) return -1;
     char *e_ic = esc(icao24);
     char *e_cs = esc(callsign ? callsign : "");
     char *e_ty = esc(aircraft_type ? aircraft_type : "");
+    const char *cat = aircraft_category ? aircraft_category : "fixed_wing";
+    char *e_cat = esc(cat);
     char *e_rg = esc(registration ? registration : "");
     char sql[1024];
     snprintf(sql, sizeof(sql),
-             "INSERT INTO aircrafts(icao24,callsign,aircraft_type,registration,max_altitude,max_speed,user_id) "
-             "VALUES('%s','%s','%s','%s',%d,%d,%d) RETURNING id",
-             e_ic, e_cs, e_ty, e_rg, max_altitude, max_speed, user_id);
-    free(e_ic); free(e_cs); free(e_ty); free(e_rg);
+             "INSERT INTO aircrafts(icao24,callsign,aircraft_type,aircraft_category,registration,max_altitude,max_speed,user_id) "
+             "VALUES('%s','%s','%s','%s','%s',%d,%d,%d) RETURNING id",
+             e_ic, e_cs, e_ty, e_cat, e_rg, max_altitude, max_speed, user_id);
+    free(e_ic); free(e_cs); free(e_ty); free(e_cat); free(e_rg);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
     int ret = -1;
@@ -350,7 +353,7 @@ char *db_aircraft_list(int user_id)
     if (!g_conn) return NULL;
     char sql[256];
     snprintf(sql, sizeof(sql),
-             "SELECT id,icao24,callsign,aircraft_type,registration,max_altitude,max_speed "
+             "SELECT id,icao24,callsign,aircraft_type,aircraft_category,registration,max_altitude,max_speed "
              "FROM aircrafts WHERE user_id=%d ORDER BY id DESC", user_id);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
@@ -363,9 +366,9 @@ char *db_aircraft_list(int user_id)
             char buf[1024];
             int m = snprintf(buf, sizeof(buf),
                 "%s{\"id\":%s,\"icao24\":\"%s\",\"callsign\":\"%s\",\"aircraft_type\":\"%s\","
-                "\"registration\":\"%s\",\"max_altitude\":%s,\"max_speed\":%s}",
+                "\"aircraft_category\":\"%s\",\"registration\":\"%s\",\"max_altitude\":%s,\"max_speed\":%s}",
                 i ? "," : "", PQgetvalue(r,i,0), PQgetvalue(r,i,1), PQgetvalue(r,i,2),
-                PQgetvalue(r,i,3), PQgetvalue(r,i,4), PQgetvalue(r,i,5), PQgetvalue(r,i,6));
+                PQgetvalue(r,i,3), PQgetvalue(r,i,4), PQgetvalue(r,i,5), PQgetvalue(r,i,6), PQgetvalue(r,i,7));
             while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
             memcpy(out+off, buf, m); off += m;
         }
@@ -381,7 +384,7 @@ char *db_aircraft_get(int id)
     if (!g_conn) return NULL;
     char sql[256];
     snprintf(sql, sizeof(sql),
-             "SELECT id,icao24,callsign,aircraft_type,registration,max_altitude,max_speed,user_id "
+             "SELECT id,icao24,callsign,aircraft_type,aircraft_category,registration,max_altitude,max_speed,user_id "
              "FROM aircrafts WHERE id=%d", id);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
@@ -390,9 +393,9 @@ char *db_aircraft_get(int id)
         out = malloc(1024);
         snprintf(out, 1024,
                  "{\"id\":%s,\"icao24\":\"%s\",\"callsign\":\"%s\",\"aircraft_type\":\"%s\","
-                 "\"registration\":\"%s\",\"max_altitude\":%s,\"max_speed\":%s,\"user_id\":%s}",
+                 "\"aircraft_category\":\"%s\",\"registration\":\"%s\",\"max_altitude\":%s,\"max_speed\":%s,\"user_id\":%s}",
                  PQgetvalue(r,0,0), PQgetvalue(r,0,1), PQgetvalue(r,0,2), PQgetvalue(r,0,3),
-                 PQgetvalue(r,0,4), PQgetvalue(r,0,5), PQgetvalue(r,0,6), PQgetvalue(r,0,7));
+                 PQgetvalue(r,0,4), PQgetvalue(r,0,5), PQgetvalue(r,0,6), PQgetvalue(r,0,7), PQgetvalue(r,0,8));
     }
     PQclear(r);
     DB_UNLOCK();
@@ -400,7 +403,8 @@ char *db_aircraft_get(int id)
 }
 
 int db_aircraft_update(int id, const char *callsign, const char *aircraft_type,
-                       const char *registration, int max_altitude, int max_speed)
+                       const char *aircraft_category, const char *registration,
+                       int max_altitude, int max_speed)
 {
     if (!g_conn) return -1;
     char sets[1024] = {0};
@@ -409,6 +413,9 @@ int db_aircraft_update(int id, const char *callsign, const char *aircraft_type,
     }
     if (aircraft_type) {
         char *e = esc(aircraft_type); snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "aircraft_type='%s',", e); free(e);
+    }
+    if (aircraft_category) {
+        char *e = esc(aircraft_category); snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "aircraft_category='%s',", e); free(e);
     }
     if (registration) {
         char *e = esc(registration); snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "registration='%s',", e); free(e);

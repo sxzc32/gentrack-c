@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS aircrafts (
     icao24 VARCHAR(8) UNIQUE NOT NULL,
     callsign VARCHAR(16),
     aircraft_type VARCHAR(32),
+    aircraft_category VARCHAR(32) DEFAULT 'fixed_wing',  -- fixed_wing=固定翼, rotary_wing=旋翼
     registration VARCHAR(32),
     max_altitude INTEGER DEFAULT 12000,
     max_speed INTEGER DEFAULT 900,

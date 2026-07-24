@@ -297,7 +297,8 @@ static struct MHD_Response *h_aircraft_create(ConnState *st, struct MHD_Connecti
     if (!icao) { cJSON_Delete(root); return err_response(400, 400, "icao24 不能为空", out_status); }
     int id = 0;
     int rc = db_aircraft_create(icao, jstr(root, "callsign"),
-                                jstr(root, "aircraft_type"), jstr(root, "registration"),
+                                jstr(root, "aircraft_type"), jstr(root, "aircraft_category"),
+                                jstr(root, "registration"),
                                 jint(root, "max_altitude", 12000),
                                 jint(root, "max_speed", 900), uid, &id);
     cJSON_Delete(root);
@@ -325,7 +326,8 @@ static struct MHD_Response *h_aircraft_update(int id, ConnState *st, int *out_st
     cJSON *root = parse_json_body(st, NULL, out_status);
     if (!root) return err_response(400, 400, "JSON 格式错误", out_status);
     int rc = db_aircraft_update(id, jstr(root, "callsign"),
-                                jstr(root, "aircraft_type"), jstr(root, "registration"),
+                                jstr(root, "aircraft_type"), jstr(root, "aircraft_category"),
+                                jstr(root, "registration"),
                                 jint(root, "max_altitude", 0), jint(root, "max_speed", 0));
     cJSON_Delete(root);
     if (rc != 0) return err_response(500, 500, "更新失败", out_status);

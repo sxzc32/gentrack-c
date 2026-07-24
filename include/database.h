@@ -40,12 +40,14 @@ int db_route_delete(int id);
 
 /* ---------- 飞行器 ---------- */
 int db_aircraft_create(const char *icao24, const char *callsign,
-                       const char *aircraft_type, const char *registration,
+                       const char *aircraft_type, const char *aircraft_category,
+                       const char *registration,
                        int max_altitude, int max_speed, int user_id, int *out_id);
 char *db_aircraft_list(int user_id);
 char *db_aircraft_get(int id);
 int db_aircraft_update(int id, const char *callsign, const char *aircraft_type,
-                       const char *registration, int max_altitude, int max_speed);
+                       const char *aircraft_category, const char *registration,
+                       int max_altitude, int max_speed);
 int db_aircraft_delete(int id);
 
 /* ---------- 飞行计划 ---------- */
