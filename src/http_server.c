@@ -473,7 +473,7 @@ static struct MHD_Response *h_adsb_send(ConnState *st, int *out_status)
         snprintf(alert_msg, sizeof(alert_msg),
                  "低空告警: %s(%s) 高度 %.0fm", m.callsign, m.icao24, m.alt);
         db_alert_create(m.flight_plan_id, "low_altitude", "warning",
-                        alert_msg, m.lat, m.lon, m.alt);
+                        alert_msg, m.lat, m.lon, m.alt, NULL);
         /* 预警也通过 WebSocket 推送 */
         char alert_json[512];
         snprintf(alert_json, sizeof(alert_json),
@@ -494,6 +494,19 @@ static struct MHD_Response *h_alert_list(struct MHD_Connection *conn, int *out_s
     int uid = require_auth(conn, &resp, out_status);
     if (uid == 0) return resp;
     char *s = db_alert_list(uid);
+    if (!s) s = strdup("[]");
+    cJSON *data = cJSON_Parse(s);
+    free(s);
+    return ok_response(out_status, data);
+}
+
+/* 当前活跃告警(status=active)，供前端轮询标牌闪烁 */
+static struct MHD_Response *h_alert_active(struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    char *s = db_alert_list_active();
     if (!s) s = strdup("[]");
     cJSON *data = cJSON_Parse(s);
     free(s);
@@ -630,6 +643,8 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
     /* 预警 */
     if (strcmp(url, "/api/alerts") == 0 && strcasecmp(method, "GET") == 0)
         return h_alert_list(conn, out_status);
+    if (strcmp(url, "/api/alerts/active") == 0 && strcasecmp(method, "GET") == 0)
+        return h_alert_active(conn, out_status);
 
     return err_response(404, 404, "接口不存在", out_status);
 }

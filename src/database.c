@@ -792,7 +792,7 @@ char *db_adsb_list_recv_recent(int limit)
 /* ============================ 预警 ============================ */
 
 int db_alert_create(int flight_plan_id, const char *type, const char *severity,
-                    const char *message, double lat, double lon, double alt)
+                    const char *message, double lat, double lon, double alt, int *out_id)
 {
     if (!g_conn) return -1;
     char *e_type = esc(type);
@@ -803,17 +803,76 @@ int db_alert_create(int flight_plan_id, const char *type, const char *severity,
     else                    snprintf(idbuf, sizeof(idbuf), "NULL");
     char sql[1024];
     snprintf(sql, sizeof(sql),
-             "INSERT INTO alerts(flight_plan_id,alert_type,severity,message,latitude,longitude,altitude) "
-             "VALUES(%s,'%s','%s','%s',%.6f,%.6f,%.2f)",
+             "INSERT INTO alerts(flight_plan_id,alert_type,severity,message,latitude,longitude,altitude,status) "
+             "VALUES(%s,'%s','%s','%s',%.6f,%.6f,%.2f,'active') RETURNING id",
              idbuf, e_type, e_sev, e_msg, lat, lon, alt);
     free(e_type); free(e_sev); free(e_msg);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
-    int ret = (PQresultStatus(r) == PGRES_COMMAND_OK) ? 0 : -1;
-    if (ret != 0) fprintf(stderr, "[db] alert create: %s\n", PQerrorMessage(g_conn));
+    int ret = -1;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) {
+        if (out_id) *out_id = atoi(PQgetvalue(r, 0, 0));
+        ret = 0;
+    } else {
+        if (PQresultStatus(r) == PGRES_COMMAND_OK) ret = 0;  /* 无 RETURNING 也算成功 */
+        else fprintf(stderr, "[db] alert create: %s\n", PQerrorMessage(g_conn));
+    }
     PQclear(r);
     DB_UNLOCK();
     return ret;
+}
+
+int db_alert_resolve(int flight_plan_id, const char *type)
+{
+    if (!g_conn) return -1;
+    char *e_type = esc(type);
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "UPDATE alerts SET status='resolved', resolved_at=now() "
+             "WHERE flight_plan_id=%d AND alert_type='%s' AND status='active'",
+             flight_plan_id, e_type);
+    free(e_type);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int ret = (PQresultStatus(r) == PGRES_COMMAND_OK) ? 0 : -1;
+    PQclear(r);
+    DB_UNLOCK();
+    return ret;
+}
+
+char *db_alert_list_active(void)
+{
+    if (!g_conn) return NULL;
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "SELECT id,flight_plan_id,alert_type,severity,message,latitude,longitude,altitude "
+             "FROM alerts WHERE status='active' ORDER BY id DESC");
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    char *out = NULL;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK) {
+        int n = PQntuples(r);
+        size_t cap = 4096; out = malloc(cap); size_t off = 0;
+        off += snprintf(out+off, cap-off, "[");
+        for (int i = 0; i < n; i++) {
+            char *e_msg = esc(PQgetvalue(r,i,4));
+            const char *fp = PQgetisnull(r,i,1) ? "null" : PQgetvalue(r,i,1);
+            char buf[1024];
+            int m = snprintf(buf, sizeof(buf),
+                "%s{\"id\":%s,\"flight_plan_id\":%s,\"type\":\"%s\",\"severity\":\"%s\","
+                "\"message\":\"%s\",\"lat\":%s,\"lon\":%s,\"alt\":%s}",
+                i ? "," : "", PQgetvalue(r,i,0), fp, PQgetvalue(r,i,2),
+                PQgetvalue(r,i,3), e_msg, PQgetvalue(r,i,5), PQgetvalue(r,i,6),
+                PQgetvalue(r,i,7));
+            free(e_msg);
+            while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
+            memcpy(out+off, buf, m); off += m;
+        }
+        off += snprintf(out+off, cap-off, "]");
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return out;
 }
 
 char *db_alert_list(int user_id)

@@ -7,6 +7,7 @@
 #include "config.h"
 #include "mqtt_client.h"
 #include "websocket_server.h"
+#include "alerts.h"
 
 #include <cJSON.h>
 #include <stdio.h>
@@ -124,6 +125,8 @@ static void *track_thread(void *arg)
     double speed_ms = ctx->flight_speed > 0 ? (double)ctx->flight_speed : 200.0;
     /* 使用飞行计划指定的高度(米)覆盖航点默认高度 */
     double flight_alt = ctx->flight_altitude > 0 ? (double)ctx->flight_altitude : 3000.0;
+    /* 记录最后航迹点，供停止/终止时触发中断告警 */
+    double last_lat = 0, last_lon = 0, last_alt = 0;
 
     if (ctx->n_wp < 2) {
         /* 单点：原地生成一个点 */
@@ -138,14 +141,19 @@ static void *track_thread(void *arg)
         m.heading = 0;
         m.vrate = 0;
         m.ts = (double)time(NULL);
-        /* CAT21 v2.6 二进制报文: 编码为 hex, 存入 DB 原始报文字段,
-         * 通过 MQTT 和 WebSocket 广播原始 hex, 不再生成 JSON */
         char *hex = cat21_to_hex(&m);
         db_adsb_insert(plan_id, m.icao24, m.callsign, m.lat, m.lon, m.alt,
                        m.vel, m.heading, m.vrate, m.ts, hex, "send");
         mqtt_publish(hex);
         websocket_broadcast(hex);
         free(hex);
+        /* 注册位置 + 单航迹告警检测 */
+        alerts_update_position(plan_id, ctx->callsign, ctx->icao24, m.lat, m.lon,
+                               m.alt, m.vel, m.ts, ctx->flight_altitude, ctx->flight_speed,
+                               ctx->wps, ctx->n_wp);
+        alert_check_track(plan_id, m.lat, m.lon, m.alt, m.vel,
+                          ctx->flight_altitude, ctx->flight_speed, ctx->wps, ctx->n_wp);
+        last_lat = m.lat; last_lon = m.lon; last_alt = m.alt;
     } else {
         /* 逐段插值 */
         for (int seg = 0; seg < ctx->n_wp - 1; seg++) {
@@ -191,21 +199,13 @@ static void *track_thread(void *arg)
                 websocket_broadcast(hex);
                 free(hex);
 
-                /* 低空预警 */
-                if (alt < 150.0) {
-                    char alert_msg[256];
-                    snprintf(alert_msg, sizeof(alert_msg),
-                             "低空告警: %s(%s) 高度 %.0fm", ctx->callsign, ctx->icao24, alt);
-                    db_alert_create(plan_id, "low_altitude", "warning",
-                                    alert_msg, lat, lon, alt);
-                    char alert_json[512];
-                    snprintf(alert_json, sizeof(alert_json),
-                             "{\"type\":\"alert\",\"alert_type\":\"low_altitude\","
-                             "\"severity\":\"warning\",\"message\":\"%s\","
-                             "\"flight_plan_id\":%d,\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.2f,\"ts\":%.3f}",
-                             alert_msg, plan_id, lat, lon, alt, m.ts);
-                    websocket_broadcast(alert_json);
-                }
+                /* 注册位置 + 单航迹告警检测(偏离/超速/过高/低空) */
+                alerts_update_position(plan_id, ctx->callsign, ctx->icao24, m.lat, m.lon,
+                                       m.alt, m.vel, m.ts, ctx->flight_altitude, ctx->flight_speed,
+                                       ctx->wps, ctx->n_wp);
+                alert_check_track(plan_id, m.lat, m.lon, m.alt, m.vel,
+                                  ctx->flight_altitude, ctx->flight_speed, ctx->wps, ctx->n_wp);
+                last_lat = m.lat; last_lon = m.lon; last_alt = m.alt;
 
                 usleep((useconds_t)(interval_s * 1000000));
             }
@@ -224,7 +224,13 @@ done:
     pthread_mutex_unlock(&g_mtx);
     if (was_running) {
         db_plan_update_status(plan_id, "finished");
+    } else {
+        /* 被 stop/terminate 强制终止 → 触发航迹中断告警(监控线程后续自动恢复) */
+        alert_fire_interrupt(plan_id, ctx->callsign, last_lat, last_lon, last_alt);
     }
+
+    /* 航迹结束：注销位置并清除单航迹类告警(中断类由监控线程自动恢复) */
+    alerts_unregister(plan_id);
 
     free(ctx);
     return NULL;

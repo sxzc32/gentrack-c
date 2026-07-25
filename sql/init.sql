@@ -100,7 +100,9 @@ CREATE TABLE IF NOT EXISTS alerts (
     latitude DOUBLE PRECISION,
     longitude DOUBLE PRECISION,
     altitude DOUBLE PRECISION,
-    created_at TIMESTAMP DEFAULT now()
+    status VARCHAR(16) DEFAULT 'active',   -- active=活跃 / resolved=已恢复
+    created_at TIMESTAMP DEFAULT now(),
+    resolved_at TIMESTAMP
 );
 
 -- 索引

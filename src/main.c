@@ -6,6 +6,7 @@
 #include "mqtt_client.h"
 #include "websocket_server.h"
 #include "track_generator.h"
+#include "alerts.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -56,6 +57,11 @@ int main(void)
         return 1;
     }
 
+    /* 告警监控线程：跨航迹间隔检测 + 航迹中断检测（非致命） */
+    if (alerts_monitor_start() != 0) {
+        fprintf(stderr, "[main] 告警监控线程启动失败（非致命）\n");
+    }
+
     printf("[main] 服务就绪：\n");
     printf("  - HTTP REST : http://0.0.0.0:%d\n", g_config.http_port);
     printf("  - WebSocket : ws://0.0.0.0:%d\n", g_config.ws_port);
@@ -87,6 +93,7 @@ int main(void)
     printf("  GET    /api/adsb/<plan_id>        某计划ADSB报文\n");
     printf("  POST   /api/adsb                  手动发送ADSB报文\n");
     printf("  GET    /api/alerts                预警列表\n");
+    printf("  GET    /api/alerts/active         活跃告警(标牌闪烁)\n");
 
     while (g_running) {
         sleep(1);
@@ -94,6 +101,7 @@ int main(void)
 
     printf("[main] 收到退出信号，正在关闭...\n");
     http_server_stop();
+    alerts_monitor_stop();
     track_stop_all();
     mqtt_stop();
     websocket_stop();

@@ -40,7 +40,7 @@ static void on_message(struct mosquitto *m, void *ud, const struct mosquitto_mes
             snprintf(alert_msg, sizeof(alert_msg),
                      "低空告警: %s(%s) 高度 %.0fm", am.callsign, am.icao24, am.alt);
             db_alert_create(0, "low_altitude", "warning", alert_msg,
-                            am.lat, am.lon, am.alt);
+                            am.lat, am.lon, am.alt, NULL);
         }
     }
     /* 解析失败则忽略（仅保留 CAT21 v2.6 规范报文） */

@@ -85,8 +85,13 @@ char *db_adsb_list_recent(int limit);
 char *db_adsb_list_recv_recent(int limit);
 
 /* ---------- 预警 ---------- */
+/* 创建告警记录(status=active)，返回新建记录 id 到 *out_id(可为NULL) */
 int db_alert_create(int flight_plan_id, const char *type, const char *severity,
-                    const char *message, double lat, double lon, double alt);
+                    const char *message, double lat, double lon, double alt, int *out_id);
+/* 将某飞行计划+类型的活跃告警标记为已恢复(status=resolved, resolved_at=now) */
+int db_alert_resolve(int flight_plan_id, const char *type);
+/* 查询当前活跃告警(status=active)，返回 JSON 数组，caller 释放 */
+char *db_alert_list_active(void);
 char *db_alert_list(int user_id);
 
 #endif /* GENTRACK_DATABASE_H */
