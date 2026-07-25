@@ -284,6 +284,77 @@ static struct MHD_Response *h_route_update(int id, ConnState *st, int *out_statu
     return ok_response(out_status, NULL);
 }
 
+/* ---------- 空域 ---------- */
+
+static struct MHD_Response *h_airspace_create(ConnState *st, struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    cJSON *root = parse_json_body(st, &resp, out_status);
+    if (!root) return resp;
+    const char *name = jstr(root, "name");
+    const char *st_  = jstr(root, "start_time");
+    cJSON *poly = cJSON_GetObjectItem(root, "polygon");
+    if (!name || !st_ || !poly) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "name/polygon/start_time 不能为空", out_status);
+    }
+    char *poly_str = cJSON_PrintUnformatted(poly);
+    /* end_time: 缺省/空串 → NULL(写 NULL) */
+    const char *et = jstr(root, "end_time");
+    const char *end_time_arg = (et && et[0]) ? et : NULL;
+    int id = 0;
+    int rc = db_airspace_create(name, jstr(root, "description"), jstr(root, "type"),
+                                poly_str, st_, end_time_arg, uid, &id);
+    free(poly_str);
+    cJSON_Delete(root);
+    if (rc != 0) return err_response(500, 500, "创建空域失败", out_status);
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddNumberToObject(data, "id", id);
+    return ok_response(out_status, data);
+}
+
+static struct MHD_Response *h_airspace_list(struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    /* ?all=1 返回所有用户的空域（用于飞行仿真叠加） */
+    const char *all = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "all");
+    int query_uid = (all && strcmp(all, "1") == 0) ? 0 : uid;
+    char *s = db_airspace_list(query_uid);
+    if (!s) s = strdup("[]");
+    cJSON *data = cJSON_Parse(s);
+    free(s);
+    return ok_response(out_status, data);
+}
+
+static struct MHD_Response *h_airspace_update(int id, ConnState *st, int *out_status)
+{
+    cJSON *root = parse_json_body(st, NULL, out_status);
+    if (!root) return err_response(400, 400, "JSON 格式错误", out_status);
+    char *poly_str = NULL;
+    cJSON *poly = cJSON_GetObjectItem(root, "polygon");
+    if (poly) poly_str = cJSON_PrintUnformatted(poly);
+    /* end_time 语义：字段缺失→不更新(NULL)；空串""→清除；非空→更新 */
+    cJSON *et_item = cJSON_GetObjectItem(root, "end_time");
+    const char *end_time_arg = NULL;  /* NULL=不更新 */
+    if (et_item) {
+        if (cJSON_IsString(et_item)) {
+            end_time_arg = et_item->valuestring;  /* 空串或非空均透传 */
+        } else if (cJSON_IsNull(et_item)) {
+            end_time_arg = "";  /* 显式 null → 清除 */
+        }
+    }
+    int rc = db_airspace_update(id, jstr(root, "name"), jstr(root, "description"),
+                                jstr(root, "type"), poly_str, jstr(root, "start_time"), end_time_arg);
+    free(poly_str);
+    cJSON_Delete(root);
+    if (rc != 0) return err_response(500, 500, "更新空域失败", out_status);
+    return ok_response(out_status, NULL);
+}
+
 /* ---------- 飞行器 ---------- */
 
 static struct MHD_Response *h_aircraft_create(ConnState *st, struct MHD_Connection *conn, int *out_status)
@@ -387,7 +458,14 @@ static struct MHD_Response *h_plan_list(struct MHD_Connection *conn, int *out_st
 /* 启动飞行计划（生成航迹） */
 static struct MHD_Response *h_plan_start(int id, int *out_status)
 {
-    if (track_start(id) != 0) return err_response(500, 500, "航迹生成启动失败", out_status);
+    char err_msg[256] = {0};
+    int rc = track_start(id, err_msg, sizeof(err_msg));
+    if (rc != 0) {
+        /* -3=禁飞区冲突 → 403；其余 → 500 */
+        int code = (rc == -3) ? 403 : 500;
+        const char *msg = err_msg[0] ? err_msg : "航迹生成启动失败";
+        return err_response(code, code, msg, out_status);
+    }
     return ok_response(out_status, NULL);
 }
 
@@ -407,6 +485,42 @@ static struct MHD_Response *h_plan_stop(int id, int *out_status)
     return ok_response(out_status, NULL);
 }
 
+/* 调度飞行计划：写 start_time + status='scheduled'，由后台调度线程到点真实启动 */
+static struct MHD_Response *h_plan_schedule(int id, ConnState *st, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    cJSON *root = parse_json_body(st, &resp, out_status);
+    if (!root) return resp;
+    const char *st_ = jstr(root, "start_time");
+    if (!st_) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "start_time 不能为空", out_status);
+    }
+    /* 校验 start_time 格式 'YYYY-MM-DD HH:MM:SS' 且不早于当前时间 */
+    struct tm tmv = {0};
+    char *ret = strptime(st_, "%Y-%m-%d %H:%M:%S", &tmv);
+    if (!ret || *ret != '\0') {
+        cJSON_Delete(root);
+        return err_response(400, 400, "start_time 格式应为 YYYY-MM-DD HH:MM:SS", out_status);
+    }
+    time_t t = mktime(&tmv);
+    if (t == (time_t)-1 || t < time(NULL)) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "开始时间不能早于当前时间", out_status);
+    }
+    int rc = db_plan_update_schedule(id, st_);
+    cJSON_Delete(root);
+    if (rc != 0) return err_response(500, 500, "调度失败(计划可能正在运行或已终止)", out_status);
+    return ok_response(out_status, NULL);
+}
+
+/* 取消调度：status 回 'created' */
+static struct MHD_Response *h_plan_unschedule(int id, int *out_status)
+{
+    if (db_plan_unschedule(id) != 0) return err_response(500, 500, "取消调度失败", out_status);
+    return ok_response(out_status, NULL);
+}
+
 /* ---------- ADSB 报文查询 ---------- */
 
 static struct MHD_Response *h_adsb_list(struct MHD_Connection *conn, int *out_status, int plan_id)
@@ -414,7 +528,7 @@ static struct MHD_Response *h_adsb_list(struct MHD_Connection *conn, int *out_st
     (void)conn;
     const char *limit_s = MHD_lookup_connection_value(conn, MHD_GET_ARGUMENT_KIND, "limit");
     int limit = limit_s ? atoi(limit_s) : 200;
-    if (limit <= 0 || limit > 5000) limit = 200;
+    if (limit <= 0 || limit > 100000) limit = 200;
     char *s = plan_id > 0 ? db_adsb_list(plan_id, limit) : db_adsb_list_recent(limit);
     if (!s) s = strdup("[]");
     cJSON *data = cJSON_Parse(s);
@@ -513,6 +627,73 @@ static struct MHD_Response *h_alert_active(struct MHD_Connection *conn, int *out
     return ok_response(out_status, data);
 }
 
+/* 仿真告警：关联飞行计划的告警(flight_plan_id IS NOT NULL) */
+static struct MHD_Response *h_alert_simulation(struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    char *s = db_alert_list_sim(uid);
+    if (!s) s = strdup("[]");
+    cJSON *data = cJSON_Parse(s);
+    free(s);
+    return ok_response(out_status, data);
+}
+
+/* 取 JSON double 字段 */
+static double jdbl(cJSON *o, const char *key, double defv)
+{
+    cJSON *j = cJSON_GetObjectItem(o, key);
+    return (j && cJSON_IsNumber(j)) ? j->valuedouble : defv;
+}
+
+/* 仿真预演：创建空域告警(前端检测到入侵时调用) */
+static struct MHD_Response *h_alert_sim_create(ConnState *st, struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    cJSON *root = parse_json_body(st, &resp, out_status);
+    if (!root) return resp;
+    int plan_id = jint(root, "flight_plan_id", 0);
+    const char *type = jstr(root, "type");
+    const char *severity = jstr(root, "severity");
+    const char *message = jstr(root, "message");
+    if (!type || !severity || !message || plan_id <= 0) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "flight_plan_id/type/severity/message 不能为空", out_status);
+    }
+    double lat = jdbl(root, "lat", 0);
+    double lon = jdbl(root, "lon", 0);
+    double alt = jdbl(root, "alt", 0);
+    int new_id = 0;
+    int rc = db_alert_create(plan_id, type, severity, message, lat, lon, alt, &new_id);
+    cJSON_Delete(root);
+    if (rc != 0) return err_response(500, 500, "创建告警失败", out_status);
+    cJSON *data = cJSON_CreateObject();
+    cJSON_AddNumberToObject(data, "id", new_id);
+    return ok_response(out_status, data);
+}
+
+/* 仿真预演：恢复空域告警(前端检测到离开时调用) */
+static struct MHD_Response *h_alert_sim_resolve(ConnState *st, struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    cJSON *root = parse_json_body(st, &resp, out_status);
+    if (!root) return resp;
+    int plan_id = jint(root, "flight_plan_id", 0);
+    const char *type = jstr(root, "type");
+    if (plan_id <= 0 || !type) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "flight_plan_id/type 不能为空", out_status);
+    }
+    db_alert_resolve(plan_id, type);
+    cJSON_Delete(root);
+    return ok_response(out_status, NULL);
+}
+
 /* ---------- 路由分发 ---------- */
 
 /* 解析路径中的数字 id：/api/routes/123 -> 123，匹配则返回 1 */
@@ -577,6 +758,27 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
         }
     }
 
+    /* 空域 */
+    if (parse_id(url, "/api/airspace", &id)) {
+        if (id == 0) {
+            if (strcasecmp(method, "GET") == 0)  return h_airspace_list(conn, out_status);
+            if (strcasecmp(method, "POST") == 0) return h_airspace_create(st, conn, out_status);
+        } else {
+            if (strcasecmp(method, "GET") == 0) {
+                char *s = db_airspace_get(id);
+                if (!s) return err_response(404, 404, "空域不存在", out_status);
+                cJSON *data = cJSON_Parse(s);
+                free(s);
+                return ok_response(out_status, data);
+            }
+            if (strcasecmp(method, "PUT") == 0)    return h_airspace_update(id, st, out_status);
+            if (strcasecmp(method, "DELETE") == 0) {
+                db_airspace_delete(id);
+                return ok_response(out_status, NULL);
+            }
+        }
+    }
+
     /* 飞行器 */
     if (parse_id(url, "/api/aircrafts", &id)) {
         if (id == 0) {
@@ -611,6 +813,13 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
             /* /api/plans/<id>/stop */
             if (strstr(url, "/stop") && strcasecmp(method, "POST") == 0)
                 return h_plan_stop(id, out_status);
+            /* /api/plans/<id>/unschedule — 必须在 /schedule 之前匹配
+             * (因 "unschedule" 字符串包含 "schedule"，strstr 会误中) */
+            if (strstr(url, "/unschedule") && strcasecmp(method, "POST") == 0)
+                return h_plan_unschedule(id, out_status);
+            /* /api/plans/<id>/schedule — 写 start_time + status=scheduled */
+            if (strstr(url, "/schedule") && strcasecmp(method, "POST") == 0)
+                return h_plan_schedule(id, st, out_status);
             if (strcasecmp(method, "GET") == 0) {
                 char *s = db_plan_get(id);
                 if (!s) return err_response(404, 404, "飞行计划不存在", out_status);
@@ -645,6 +854,12 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
         return h_alert_list(conn, out_status);
     if (strcmp(url, "/api/alerts/active") == 0 && strcasecmp(method, "GET") == 0)
         return h_alert_active(conn, out_status);
+    if (strcmp(url, "/api/alerts/simulation") == 0 && strcasecmp(method, "GET") == 0)
+        return h_alert_simulation(conn, out_status);
+    if (strcmp(url, "/api/alerts/sim/create") == 0 && strcasecmp(method, "POST") == 0)
+        return h_alert_sim_create(st, conn, out_status);
+    if (strcmp(url, "/api/alerts/sim/resolve") == 0 && strcasecmp(method, "POST") == 0)
+        return h_alert_sim_resolve(st, conn, out_status);
 
     return err_response(404, 404, "接口不存在", out_status);
 }

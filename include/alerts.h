@@ -48,6 +48,12 @@ int alert_check_track(int plan_id, double lat, double lon, double alt, double ve
 void alert_fire_interrupt(int plan_id, const char *callsign,
                           double lat, double lon, double alt);
 
+/* 实时空域入侵检测(供 mqtt on_message 调用，无 plan_id)。
+ * 用 icao24 维护内存状态：进入时创建告警，离开时恢复告警。
+ * 禁飞区→critical(flight_plan_id=NULL), 限飞区→warning */
+void alert_check_airspace_realtime(const char *icao24, const char *callsign,
+                                   double lat, double lon, double alt);
+
 /* 启动/停止后台监控线程（跨航迹间隔检测 + 航迹中断检测） */
 int  alerts_monitor_start(void);
 void alerts_monitor_stop(void);

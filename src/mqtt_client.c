@@ -4,6 +4,7 @@
 #include "mqtt_client.h"
 #include "adsb_codec.h"
 #include "database.h"
+#include "alerts.h"
 #include "websocket_server.h"
 
 #include <mosquitto.h>
@@ -42,6 +43,8 @@ static void on_message(struct mosquitto *m, void *ud, const struct mosquitto_mes
             db_alert_create(0, "low_altitude", "warning", alert_msg,
                             am.lat, am.lon, am.alt, NULL);
         }
+        /* 实时空域入侵检测：禁飞区→critical, 限飞区→warning */
+        alert_check_airspace_realtime(am.icao24, am.callsign, am.lat, am.lon, am.alt);
     }
     /* 解析失败则忽略（仅保留 CAT21 v2.6 规范报文） */
     free(text);

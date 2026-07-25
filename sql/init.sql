@@ -25,6 +25,22 @@ CREATE TABLE IF NOT EXISTS routes (
     updated_at TIMESTAMP DEFAULT now()
 );
 
+-- 空域表
+CREATE TABLE IF NOT EXISTS airspaces (
+    id SERIAL PRIMARY KEY,
+    name VARCHAR(128) NOT NULL,
+    description TEXT,
+    type VARCHAR(32) NOT NULL DEFAULT 'restricted',  -- prohibited=禁飞区, restricted=限制区, danger=危险区
+    polygon JSON NOT NULL,              -- [{lat,lon},...] 多边形顶点(不重复闭合点)
+    start_time TIMESTAMP NOT NULL,     -- 启用时间
+    end_time TIMESTAMP,                 -- 结束时间(NULL=长期有效)
+    user_id INTEGER REFERENCES users(id),
+    created_at TIMESTAMP DEFAULT now(),
+    updated_at TIMESTAMP DEFAULT now()
+);
+-- 兼容旧库：若表已存在但缺少 type 列，则自动补列
+ALTER TABLE airspaces ADD COLUMN IF NOT EXISTS type VARCHAR(32) NOT NULL DEFAULT 'restricted';
+
 -- 飞行器表
 CREATE TABLE IF NOT EXISTS aircrafts (
     id SERIAL PRIMARY KEY,
@@ -107,6 +123,7 @@ CREATE TABLE IF NOT EXISTS alerts (
 
 -- 索引
 CREATE INDEX IF NOT EXISTS idx_routes_user ON routes(user_id);
+CREATE INDEX IF NOT EXISTS idx_airspaces_user ON airspaces(user_id);
 CREATE INDEX IF NOT EXISTS idx_aircrafts_user ON aircrafts(user_id);
 CREATE INDEX IF NOT EXISTS idx_flight_plans_user ON flight_plans(user_id);
 CREATE INDEX IF NOT EXISTS idx_flight_plans_status ON flight_plans(status);

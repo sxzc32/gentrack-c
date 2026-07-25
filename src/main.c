@@ -7,25 +7,56 @@
 #include "websocket_server.h"
 #include "track_generator.h"
 #include "alerts.h"
+#include "plan_scheduler.h"
 
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <execinfo.h>
 
 static volatile sig_atomic_t g_running = 1;
 AppConfig g_config;
 
 static void on_signal(int sig)
 {
-    (void)sig;
+    /* 异步信号安全：用 write 而非 fprintf */
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "[main] 收到退出信号 %d\n", sig);
+    if (n > 0) (void)write(2, buf, (size_t)n);
     g_running = 0;
+}
+
+/* 崩溃信号处理：打印信号编号与 backtrace 到 stderr，便于定位"无声崩溃" */
+static void crash_handler(int sig)
+{
+    void *bt[32];
+    int n = backtrace(bt, 32);
+    fprintf(stderr, "\n[main] *** 进程崩溃! 信号=%d ***\n", sig);
+    backtrace_symbols_fd(bt, n, 2);
+    fprintf(stderr, "[main] *** backtrace 结束 ***\n");
+    fflush(stderr);
+    signal(sig, SIG_DFL);
+    raise(sig);
 }
 
 int main(void)
 {
     signal(SIGINT,  on_signal);
     signal(SIGTERM, on_signal);
+    /* 忽略 SIGPIPE：写已关闭的 socket(MQTT broker 短暂断开/HTTP 客户端中断)时默认
+     * 会终止进程且不留任何日志，表现为后端"无声崩溃"。libmicrohttpd/mosquitto
+     * 内部虽多已处理，但保险起见全局忽略，写操作改返回 EPIPE 由调用方判断。 */
+    signal(SIGPIPE, SIG_IGN);
+    /* 捕获致命信号打印 backtrace，定位崩溃根因（SIGTRAP 不捕获，以免干扰调试器） */
+    signal(SIGSEGV, crash_handler);
+    signal(SIGABRT, crash_handler);
+    signal(SIGBUS,  crash_handler);
+    signal(SIGFPE,  crash_handler);
+    signal(SIGILL,  crash_handler);
+    signal(SIGSYS,  crash_handler);   /* bad system call (seccomp/sandbox) */
+    signal(SIGXCPU, crash_handler);   /* CPU 限制超限 */
+    signal(SIGXFSZ, crash_handler);   /* 文件大小超限 */
 
     printf("[main] gentrack-c 航迹管理系统后端启动中...\n");
 
@@ -62,6 +93,11 @@ int main(void)
         fprintf(stderr, "[main] 告警监控线程启动失败（非致命）\n");
     }
 
+    /* 计划调度线程：定时触发 status='scheduled' 且到点的飞行计划（非致命） */
+    if (plan_scheduler_start() != 0) {
+        fprintf(stderr, "[main] 计划调度线程启动失败（非致命）\n");
+    }
+
     printf("[main] 服务就绪：\n");
     printf("  - HTTP REST : http://0.0.0.0:%d\n", g_config.http_port);
     printf("  - WebSocket : ws://0.0.0.0:%d\n", g_config.ws_port);
@@ -89,6 +125,8 @@ int main(void)
     printf("  DELETE /api/plans/<id>            删除飞行计划\n");
     printf("  POST   /api/plans/<id>/terminate  终止飞行计划\n");
     printf("  POST   /api/plans/<id>/stop       停止飞行计划(终止航迹)\n");
+    printf("  POST   /api/plans/<id>/schedule   调度飞行计划(写start_time,状态=scheduled)\n");
+    printf("  POST   /api/plans/<id>/unschedule 取消调度(状态回created)\n");
     printf("  GET    /api/adsb                  最近ADSB报文\n");
     printf("  GET    /api/adsb/<plan_id>        某计划ADSB报文\n");
     printf("  POST   /api/adsb                  手动发送ADSB报文\n");
@@ -102,6 +140,7 @@ int main(void)
     printf("[main] 收到退出信号，正在关闭...\n");
     http_server_stop();
     alerts_monitor_stop();
+    plan_scheduler_stop();
     track_stop_all();
     mqtt_stop();
     websocket_stop();

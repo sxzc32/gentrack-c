@@ -236,7 +236,7 @@ done:
     return NULL;
 }
 
-int track_start(int flight_plan_id)
+int track_start(int flight_plan_id, char *err_msg, size_t err_msg_len)
 {
     char icao24[16] = {0}, callsign[32] = {0}, wps_json[8192] = {0};
     int max_speed = 0, max_alt = 0;
@@ -246,8 +246,29 @@ int track_start(int flight_plan_id)
                            &max_speed, &max_alt,
                            &flight_altitude, &flight_speed,
                            wps_json, sizeof(wps_json)) != 0) {
+        if (err_msg) snprintf(err_msg, err_msg_len, "飞行计划不存在或缺少航线");
         return -1;
     }
+    /* 禁飞区检查：航线任一航点落入当前生效的禁飞区则拒绝启动 */
+    char nf_msg[256] = {0};
+    int nf = db_airspace_check_prohibited(wps_json, nf_msg, sizeof(nf_msg));
+    if (nf == 1) {
+        fprintf(stderr, "[track] 计划 %d 禁飞区拦截: %s\n", flight_plan_id, nf_msg);
+        if (err_msg) snprintf(err_msg, err_msg_len, "%s", nf_msg);
+        return -3;
+    }
+    /* 防御：若该计划已有航迹线程在跑(g_running 已置位)，拒绝重复启动。
+     * 与 plan_scheduler 的 db_plan_claim_scheduled CAS 形成双保险，
+     * 避免手动启动与调度线程并发触发同一计划。 */
+    pthread_mutex_lock(&g_mtx);
+    if (flight_plan_id < (int)(sizeof(g_running)/sizeof(g_running[0])) &&
+        g_running[flight_plan_id]) {
+        pthread_mutex_unlock(&g_mtx);
+        fprintf(stderr, "[track] 计划 %d 已在运行，拒绝重复启动\n", flight_plan_id);
+        if (err_msg) snprintf(err_msg, err_msg_len, "该计划已在运行，请勿重复启动");
+        return -2;
+    }
+    pthread_mutex_unlock(&g_mtx);
     TrackCtx *ctx = calloc(1, sizeof(TrackCtx));
     ctx->plan_id = flight_plan_id;
     snprintf(ctx->icao24, sizeof(ctx->icao24), "%s", icao24);

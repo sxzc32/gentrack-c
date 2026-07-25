@@ -36,12 +36,15 @@ enum {
     AT_SEP_HORIZONTAL,
     AT_SEP_VERTICAL,
     AT_LOW_ALTITUDE,
+    AT_AIRSPACE_PROHIBITED,   /* 禁飞区入侵(critical) */
+    AT_AIRSPACE_RESTRICTED,   /* 限飞区入侵(warning) */
     AT_TYPE_COUNT
 };
 
 static const char *ALERT_TYPE_NAME[AT_TYPE_COUNT] = {
     "route_deviation", "overspeed", "over_altitude",
-    "track_interrupt", "sep_horizontal", "sep_vertical", "low_altitude"
+    "track_interrupt", "sep_horizontal", "sep_vertical", "low_altitude",
+    "airspace_prohibited", "airspace_restricted"
 };
 
 typedef struct {
@@ -209,6 +212,8 @@ void alerts_unregister(int plan_id)
     alert_clear_force(plan_id, AT_LOW_ALTITUDE);
     alert_clear_force(plan_id, AT_SEP_HORIZONTAL);
     alert_clear_force(plan_id, AT_SEP_VERTICAL);
+    alert_clear_force(plan_id, AT_AIRSPACE_PROHIBITED);
+    alert_clear_force(plan_id, AT_AIRSPACE_RESTRICTED);
 }
 
 void alert_fire_interrupt(int plan_id, const char *callsign,
@@ -218,6 +223,105 @@ void alert_fire_interrupt(int plan_id, const char *callsign,
     snprintf(msg, sizeof(msg), "航迹中断告警: %s 航迹已停止",
              callsign ? callsign : "");
     alert_set(plan_id, AT_TRACK_INTERRUPT, "critical", msg, lat, lon, alt);
+}
+
+/* ---------- 实时空域入侵检测(mqtt recv 路径，无 plan_id) ---------- */
+
+#define MAX_RT_TRACKS 256
+typedef struct {
+    char   icao24[16];
+    char   callsign[32];
+    int    prohib_alert_id;   /* 活跃的禁飞区告警 ID，0=无 */
+    int    restr_alert_id;    /* 活跃的限飞区告警 ID，0=无 */
+} RtAirspaceState;
+static RtAirspaceState g_rt_airspace[MAX_RT_TRACKS];
+static int g_rt_airspace_n = 0;
+static pthread_mutex_t g_rt_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+/* 查找或创建 icao24 对应的实时状态条目，返回索引，-1=满 */
+static int rt_airspace_find(const char *icao24)
+{
+    for (int i = 0; i < g_rt_airspace_n; i++)
+        if (strcmp(g_rt_airspace[i].icao24, icao24) == 0) return i;
+    if (g_rt_airspace_n >= MAX_RT_TRACKS) return -1;
+    int i = g_rt_airspace_n++;
+    snprintf(g_rt_airspace[i].icao24, sizeof(g_rt_airspace[i].icao24), "%s", icao24);
+    g_rt_airspace[i].callsign[0] = '\0';
+    g_rt_airspace[i].prohib_alert_id = 0;
+    g_rt_airspace[i].restr_alert_id = 0;
+    return i;
+}
+
+void alert_check_airspace_realtime(const char *icao24, const char *callsign,
+                                   double lat, double lon, double alt)
+{
+    if (!icao24 || !icao24[0]) return;
+
+    int as_id = 0;
+    char as_name[128] = {0};
+    int viol = db_airspace_check_violation(lat, lon, &as_id, as_name, sizeof(as_name));
+
+    pthread_mutex_lock(&g_rt_mtx);
+    int idx = rt_airspace_find(icao24);
+    if (idx < 0) { pthread_mutex_unlock(&g_rt_mtx); return; }
+    if (callsign && callsign[0])
+        snprintf(g_rt_airspace[idx].callsign, sizeof(g_rt_airspace[idx].callsign), "%s", callsign);
+    int prohib_id = g_rt_airspace[idx].prohib_alert_id;
+    int restr_id  = g_rt_airspace[idx].restr_alert_id;
+    pthread_mutex_unlock(&g_rt_mtx);
+
+    const char *cs = g_rt_airspace[idx].callsign[0] ? g_rt_airspace[idx].callsign : icao24;
+
+    /* 禁飞区处理：进入→创建，离开→恢复 */
+    if (viol == 1) {
+        if (prohib_id == 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "禁飞区入侵告警: %s 进入禁飞区[%s](ID:%d)", cs, as_name, as_id);
+            int new_id = 0;
+            db_alert_create(0, "airspace_prohibited", "critical", msg, lat, lon, alt, &new_id);
+            pthread_mutex_lock(&g_rt_mtx);
+            g_rt_airspace[idx].prohib_alert_id = new_id;
+            pthread_mutex_unlock(&g_rt_mtx);
+            printf("[alert] RT-ON  %s airspace_prohibited: %s\n", icao24, msg);
+        }
+        /* 若有限飞区告警活跃，禁飞区优先→恢复限飞区 */
+        if (restr_id != 0) {
+            db_alert_resolve_by_id(restr_id);
+            pthread_mutex_lock(&g_rt_mtx);
+            g_rt_airspace[idx].restr_alert_id = 0;
+            pthread_mutex_unlock(&g_rt_mtx);
+        }
+    } else {
+        if (prohib_id != 0) {
+            db_alert_resolve_by_id(prohib_id);
+            pthread_mutex_lock(&g_rt_mtx);
+            g_rt_airspace[idx].prohib_alert_id = 0;
+            pthread_mutex_unlock(&g_rt_mtx);
+            printf("[alert] RT-OFF %s airspace_prohibited\n", icao24);
+        }
+    }
+
+    /* 限飞区处理（仅在未命中禁飞区时） */
+    if (viol == 2) {
+        if (restr_id == 0) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "限飞区入侵告警: %s 进入限飞区[%s](ID:%d)", cs, as_name, as_id);
+            int new_id = 0;
+            db_alert_create(0, "airspace_restricted", "warning", msg, lat, lon, alt, &new_id);
+            pthread_mutex_lock(&g_rt_mtx);
+            g_rt_airspace[idx].restr_alert_id = new_id;
+            pthread_mutex_unlock(&g_rt_mtx);
+            printf("[alert] RT-ON  %s airspace_restricted: %s\n", icao24, msg);
+        }
+    } else if (viol != 1) {  /* 既不在禁飞区也不在限飞区 */
+        if (restr_id != 0) {
+            db_alert_resolve_by_id(restr_id);
+            pthread_mutex_lock(&g_rt_mtx);
+            g_rt_airspace[idx].restr_alert_id = 0;
+            pthread_mutex_unlock(&g_rt_mtx);
+            printf("[alert] RT-OFF %s airspace_restricted\n", icao24);
+        }
+    }
 }
 
 /* ---------- 单航迹检测 ---------- */
@@ -263,6 +367,27 @@ int alert_check_track(int plan_id, double lat, double lon, double alt, double ve
         alert_set(plan_id, AT_LOW_ALTITUDE, "warning", msg, lat, lon, alt);
     } else {
         alert_clear(plan_id, AT_LOW_ALTITUDE);
+    }
+
+    /* 空域入侵检测：禁飞区→critical, 限飞区→warning */
+    {
+        int as_id = 0;
+        char as_name[128] = {0};
+        int viol = db_airspace_check_violation(lat, lon, &as_id, as_name, sizeof(as_name));
+        if (viol == 1) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "禁飞区入侵告警: 航迹进入禁飞区[%s](ID:%d)", as_name, as_id);
+            alert_set(plan_id, AT_AIRSPACE_PROHIBITED, "critical", msg, lat, lon, alt);
+            alert_clear(plan_id, AT_AIRSPACE_RESTRICTED);  /* 禁飞区优先，清除限飞区告警 */
+        } else if (viol == 2) {
+            char msg[256];
+            snprintf(msg, sizeof(msg), "限飞区入侵告警: 航迹进入限飞区[%s](ID:%d)", as_name, as_id);
+            alert_set(plan_id, AT_AIRSPACE_RESTRICTED, "warning", msg, lat, lon, alt);
+            alert_clear(plan_id, AT_AIRSPACE_PROHIBITED);
+        } else {
+            alert_clear(plan_id, AT_AIRSPACE_PROHIBITED);
+            alert_clear(plan_id, AT_AIRSPACE_RESTRICTED);
+        }
     }
 
     /* 航迹在产生新点 → 中断告警应解除 */

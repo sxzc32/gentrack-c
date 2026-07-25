@@ -38,6 +38,30 @@ int db_route_update(int id, const char *name, const char *description,
                     const char *waypoints_json);
 int db_route_delete(int id);
 
+/* ---------- 空域 ---------- */
+/* polygon_json 为 JSON 数组字符串：[{lat,lon},...]
+ * type: "prohibited"(禁飞区) / "restricted"(限制区) / "danger"(危险区)，NULL 默认 restricted
+ * start_time/end_time 为 'YYYY-MM-DD HH:MM:SS' 字符串；end_time 为 NULL/空串时写 NULL */
+int db_airspace_create(const char *name, const char *description, const char *type,
+                       const char *polygon_json, const char *start_time,
+                       const char *end_time, int user_id, int *out_id);
+char *db_airspace_list(int user_id);   /* user_id<=0 返回全部 */
+char *db_airspace_get(int id);
+/* end_time 语义：传 NULL 表示不更新该字段；传空串 "" 表示清除(置 NULL)；传非空串表示更新 */
+int db_airspace_update(int id, const char *name, const char *description, const char *type,
+                       const char *polygon_json, const char *start_time,
+                       const char *end_time);
+int db_airspace_delete(int id);
+/* 禁飞区检查：检查 waypoints_json 中是否有航点落入当前生效的禁飞区(type='prohibited')。
+ * waypoints_json: "[{lat,lon,alt},...]"
+ * 返回: 1=命中禁飞区(out_msg 填充冲突描述), 0=无冲突, <0=错误 */
+int db_airspace_check_prohibited(const char *waypoints_json, char *out_msg, size_t msg_len);
+/* 实时空域违规检查：检查单个位置点是否落入当前生效的禁飞区或限飞区。
+ * 返回: 0=无冲突, 1=禁飞区(prohibited), 2=限飞区(restricted), <0=错误
+ * out_as_id/out_name: 填充命中的空域 ID 和名称 */
+int db_airspace_check_violation(double lat, double lon,
+                                int *out_as_id, char *out_name, size_t name_len);
+
 /* ---------- 飞行器 ---------- */
 int db_aircraft_create(const char *icao24, const char *callsign,
                        const char *aircraft_type, const char *aircraft_category,
@@ -56,6 +80,19 @@ int db_plan_create(const char *name, int aircraft_id, int route_id,
                    const char *start_time, int flight_altitude, int flight_speed,
                    int user_id, int *out_id);
 int db_plan_update_status(int id, const char *status);
+/* 启动 fail-safe：把所有 status='running' 的计划重置为 'stopped'。
+ * 后端重启后内存线程已丢失，DB 残留的 running 会变成"幽灵计划"(无线程但显示运行中)。
+ * 返回受影响行数，<0=错误 */
+int db_plan_reset_stale_running(void);
+/* 调度：更新 start_time 并置 status='scheduled'（仅 created/scheduled 可调度） */
+int db_plan_update_schedule(int id, const char *start_time);
+/* 取消调度：status 回 'created'（保留 start_time） */
+int db_plan_unschedule(int id);
+/* 查询所有 status='scheduled' 计划，返回 JSON 数组 [{id, start_epoch}]，caller 释放 */
+char *db_plan_list_scheduled(void);
+/* 原子抢占：UPDATE status='running' WHERE id=? AND status='scheduled' RETURNING id
+ * 返回 1=抢占成功可 track_start，0=已被抢占，<0=错误 */
+int db_plan_claim_scheduled(int id);
 char *db_plan_list(int user_id);
 char *db_plan_get(int id);
 /* 查询某飞行计划对应的航线 waypoints 与飞行器信息（用于航迹生成） */
@@ -90,8 +127,13 @@ int db_alert_create(int flight_plan_id, const char *type, const char *severity,
                     const char *message, double lat, double lon, double alt, int *out_id);
 /* 将某飞行计划+类型的活跃告警标记为已恢复(status=resolved, resolved_at=now) */
 int db_alert_resolve(int flight_plan_id, const char *type);
+/* 按 ID 将告警标记为已恢复(用于实时告警 flight_plan_id IS NULL 的场景) */
+int db_alert_resolve_by_id(int alert_id);
 /* 查询当前活跃告警(status=active)，返回 JSON 数组，caller 释放 */
 char *db_alert_list_active(void);
+/* 实时预警列表(flight_plan_id IS NULL，与飞行计划无关)，caller 释放 */
 char *db_alert_list(int user_id);
+/* 仿真告警列表(flight_plan_id IS NOT NULL，关联该用户飞行计划)，caller 释放 */
+char *db_alert_list_sim(int user_id);
 
 #endif /* GENTRACK_DATABASE_H */

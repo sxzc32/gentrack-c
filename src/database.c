@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <cJSON.h>
 
 static PGconn *g_conn = NULL;
 /* 全局数据库互斥锁：libpq 单连接非线程安全，HTTP 线程与 MQTT/航迹线程需串行访问 */
@@ -312,6 +313,351 @@ int db_route_delete(int id)
     return ret;
 }
 
+/* ============================ 空域 ============================ */
+
+int db_airspace_create(const char *name, const char *description, const char *type,
+                       const char *polygon_json, const char *start_time,
+                       const char *end_time, int user_id, int *out_id)
+{
+    if (!g_conn) return -1;
+    char *e_name = esc(name);
+    char *e_desc = esc(description ? description : "");
+    const char *type_val = (type && type[0]) ? type : "restricted";
+    char *e_type  = esc(type_val);
+    char *e_poly = esc(polygon_json);
+    char *e_st   = esc(start_time);
+    /* end_time 为 NULL 或空串时写 NULL */
+    char end_sql[64];
+    if (end_time && end_time[0]) {
+        char *e_et = esc(end_time);
+        snprintf(end_sql, sizeof(end_sql), "'%s'", e_et);
+        free(e_et);
+    } else {
+        snprintf(end_sql, sizeof(end_sql), "NULL");
+    }
+    char sql[6144];
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO airspaces(name,description,type,polygon,start_time,end_time,user_id) "
+             "VALUES('%s','%s','%s','%s'::json,'%s',%s,%d) RETURNING id",
+             e_name, e_desc, e_type, e_poly, e_st, end_sql, user_id);
+    free(e_name); free(e_desc); free(e_type); free(e_poly); free(e_st);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int ret = -1;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) {
+        if (out_id) *out_id = atoi(PQgetvalue(r, 0, 0));
+        ret = 0;
+    } else fprintf(stderr, "[db] airspace create: %s\n", PQerrorMessage(g_conn));
+    PQclear(r);
+    DB_UNLOCK();
+    return ret;
+}
+
+char *db_airspace_list(int user_id)
+{
+    if (!g_conn) return NULL;
+    char sql[512];
+    if (user_id > 0) {
+        snprintf(sql, sizeof(sql),
+                 "SELECT id,name,description,type,polygon::text,"
+                 "to_char(start_time,'YYYY-MM-DD HH24:MI:SS'),"
+                 "to_char(end_time,'YYYY-MM-DD HH24:MI:SS'),"
+                 "to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
+                 "FROM airspaces WHERE user_id=%d ORDER BY id DESC", user_id);
+    } else {
+        snprintf(sql, sizeof(sql),
+                 "SELECT id,name,description,type,polygon::text,"
+                 "to_char(start_time,'YYYY-MM-DD HH24:MI:SS'),"
+                 "to_char(end_time,'YYYY-MM-DD HH24:MI:SS'),"
+                 "to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
+                 "FROM airspaces ORDER BY id DESC");
+    }
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    char *out = NULL;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK) {
+        int n = PQntuples(r);
+        size_t cap = 4096;
+        out = malloc(cap);
+        size_t off = 0;
+        off += snprintf(out+off, cap-off, "[");
+        for (int i = 0; i < n; i++) {
+            char *e_name = esc(PQgetvalue(r,i,1));
+            char *e_desc = esc(PQgetvalue(r,i,2));
+            const char *type_val = PQgetvalue(r,i,3);
+            /* 列序: 0=id 1=name 2=description 3=type 4=polygon
+             *       5=start_time 6=end_time 7=created_at */
+            int et_null = PQgetisnull(r, i, 6);
+            const char *et_val = PQgetvalue(r,i,6);
+            char buf[3072];
+            int m;
+            if (!et_null && et_val && et_val[0]) {
+                m = snprintf(buf, sizeof(buf),
+                    "%s{\"id\":%s,\"name\":\"%s\",\"description\":\"%s\",\"type\":\"%s\",\"polygon\":%s,"
+                    "\"start_time\":\"%s\",\"end_time\":\"%s\",\"created_at\":\"%s\"}",
+                    i ? "," : "", PQgetvalue(r,i,0), e_name, e_desc, type_val, PQgetvalue(r,i,4),
+                    PQgetvalue(r,i,5), et_val, PQgetvalue(r,i,7));
+            } else {
+                m = snprintf(buf, sizeof(buf),
+                    "%s{\"id\":%s,\"name\":\"%s\",\"description\":\"%s\",\"type\":\"%s\",\"polygon\":%s,"
+                    "\"start_time\":\"%s\",\"end_time\":null,\"created_at\":\"%s\"}",
+                    i ? "," : "", PQgetvalue(r,i,0), e_name, e_desc, type_val, PQgetvalue(r,i,4),
+                    PQgetvalue(r,i,5), PQgetvalue(r,i,7));
+            }
+            free(e_name); free(e_desc);
+            while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
+            memcpy(out+off, buf, m); off += m;
+        }
+        off += snprintf(out+off, cap-off, "]");
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return out;
+}
+
+char *db_airspace_get(int id)
+{
+    if (!g_conn) return NULL;
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "SELECT id,name,description,type,polygon::text,user_id,"
+             "to_char(start_time,'YYYY-MM-DD HH24:MI:SS'),"
+             "to_char(end_time,'YYYY-MM-DD HH24:MI:SS'),"
+             "to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
+             "FROM airspaces WHERE id=%d", id);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    char *out = NULL;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) {
+        /* 列序: 0=id 1=name 2=description 3=type 4=polygon 5=user_id
+         *       6=start_time 7=end_time 8=created_at */
+        int et_null = PQgetisnull(r, 0, 7);
+        const char *et_val = PQgetvalue(r,0,7);
+        out = malloc(2048);
+        if (!et_null && et_val && et_val[0]) {
+            snprintf(out, 2048,
+                     "{\"id\":%s,\"name\":\"%s\",\"description\":\"%s\",\"type\":\"%s\",\"polygon\":%s,"
+                     "\"user_id\":%s,\"start_time\":\"%s\",\"end_time\":\"%s\",\"created_at\":\"%s\"}",
+                     PQgetvalue(r,0,0), PQgetvalue(r,0,1), PQgetvalue(r,0,2), PQgetvalue(r,0,3),
+                     PQgetvalue(r,0,4), PQgetvalue(r,0,5), PQgetvalue(r,0,6), et_val, PQgetvalue(r,0,8));
+        } else {
+            snprintf(out, 2048,
+                     "{\"id\":%s,\"name\":\"%s\",\"description\":\"%s\",\"type\":\"%s\",\"polygon\":%s,"
+                     "\"user_id\":%s,\"start_time\":\"%s\",\"end_time\":null,\"created_at\":\"%s\"}",
+                     PQgetvalue(r,0,0), PQgetvalue(r,0,1), PQgetvalue(r,0,2), PQgetvalue(r,0,3),
+                     PQgetvalue(r,0,4), PQgetvalue(r,0,5), PQgetvalue(r,0,6), PQgetvalue(r,0,8));
+        }
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return out;
+}
+
+int db_airspace_update(int id, const char *name, const char *description, const char *type,
+                       const char *polygon_json, const char *start_time,
+                       const char *end_time)
+{
+    if (!g_conn) return -1;
+    char sets[4096] = {0};
+    if (name) {
+        char *e = esc(name); snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "name='%s',", e); free(e);
+    }
+    if (description) {
+        char *e = esc(description); snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "description='%s',", e); free(e);
+    }
+    if (type) {
+        char *e = esc(type); snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "type='%s',", e); free(e);
+    }
+    if (polygon_json) {
+        char *e = esc(polygon_json); snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "polygon='%s'::json,", e); free(e);
+    }
+    if (start_time) {
+        char *e = esc(start_time); snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "start_time='%s',", e); free(e);
+    }
+    /* end_time: NULL=不更新; 空串=置NULL; 非空=更新 */
+    if (end_time) {
+        if (end_time[0] == '\0') {
+            snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "end_time=NULL,");
+        } else {
+            char *e = esc(end_time); snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "end_time='%s',", e); free(e);
+        }
+    }
+    if (strlen(sets) == 0) return 0;
+    sets[strlen(sets)-1] = '\0';
+    char sql[5120];
+    snprintf(sql, sizeof(sql), "UPDATE airspaces SET %s,updated_at=now() WHERE id=%d", sets, id);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int ret = (PQresultStatus(r) == PGRES_COMMAND_OK) ? 0 : -1;
+    PQclear(r);
+    DB_UNLOCK();
+    return ret;
+}
+
+int db_airspace_delete(int id)
+{
+    if (!g_conn) return -1;
+    char sql[128];
+    snprintf(sql, sizeof(sql), "DELETE FROM airspaces WHERE id=%d", id);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int ret = (PQresultStatus(r) == PGRES_COMMAND_OK) ? 0 : -1;
+    PQclear(r);
+    DB_UNLOCK();
+    return ret;
+}
+
+/* 射线法判断点 (lat,lon) 是否在多边形内部 */
+static int point_in_polygon(double lat, double lon,
+                            const double *plats, const double *plons, int n)
+{
+    int inside = 0;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        double yi = plats[i], yj = plats[j];
+        double xi = plons[i], xj = plons[j];
+        if (((yi > lat) != (yj > lat)) &&
+            (lon < (xj - xi) * (lat - yi) / (yj - yi) + xi))
+            inside = !inside;
+    }
+    return inside;
+}
+
+/* 禁飞区检查：遍历当前生效的 type='prohibited' 空域，检查每个航点是否落入。
+ * waypoints_json: "[{lat,lon,alt},...]"
+ * 返回: 1=命中禁飞区(out_msg 填充), 0=无冲突, <0=错误 */
+int db_airspace_check_prohibited(const char *waypoints_json,
+                                 char *out_msg, size_t msg_len)
+{
+    if (!g_conn || !waypoints_json) return -1;
+
+    cJSON *wps = cJSON_Parse(waypoints_json);
+    if (!wps || !cJSON_IsArray(wps)) {
+        if (wps) cJSON_Delete(wps);
+        return -1;
+    }
+    int n_wp = cJSON_GetArraySize(wps);
+    if (n_wp == 0) { cJSON_Delete(wps); return 0; }
+
+    /* 查询当前生效的禁飞区：start_time<=now 且 (end_time 为空或 >=now) */
+    const char *sql =
+        "SELECT id,name,polygon::text FROM airspaces "
+        "WHERE type='prohibited' AND start_time <= now() "
+        "AND (end_time IS NULL OR end_time >= now())";
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int found = 0;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK) {
+        int n_as = PQntuples(r);
+        for (int ai = 0; ai < n_as && !found; ai++) {
+            const char *as_id   = PQgetvalue(r, ai, 0);
+            const char *as_name = PQgetvalue(r, ai, 1);
+            const char *poly_s  = PQgetvalue(r, ai, 2);
+
+            cJSON *poly = cJSON_Parse(poly_s);
+            if (!poly || !cJSON_IsArray(poly)) { if (poly) cJSON_Delete(poly); continue; }
+            int n_poly = cJSON_GetArraySize(poly);
+            if (n_poly < 3) { cJSON_Delete(poly); continue; }
+
+            double *plats = malloc(n_poly * sizeof(double));
+            double *plons = malloc(n_poly * sizeof(double));
+            if (!plats || !plons) { free(plats); free(plons); cJSON_Delete(poly); continue; }
+            for (int k = 0; k < n_poly; k++) {
+                cJSON *pt = cJSON_GetArrayItem(poly, k);
+                cJSON *jlat = cJSON_GetObjectItem(pt, "lat");
+                cJSON *jlon = cJSON_GetObjectItem(pt, "lon");
+                plats[k] = jlat ? jlat->valuedouble : 0;
+                plons[k] = jlon ? jlon->valuedouble : 0;
+            }
+            cJSON_Delete(poly);
+
+            /* 逐航点检测 */
+            for (int wi = 0; wi < n_wp && !found; wi++) {
+                cJSON *wp   = cJSON_GetArrayItem(wps, wi);
+                cJSON *jlat = cJSON_GetObjectItem(wp, "lat");
+                cJSON *jlon = cJSON_GetObjectItem(wp, "lon");
+                double lat = jlat ? jlat->valuedouble : 0;
+                double lon = jlon ? jlon->valuedouble : 0;
+                if (point_in_polygon(lat, lon, plats, plons, n_poly)) {
+                    found = 1;
+                    if (out_msg && msg_len > 0)
+                        snprintf(out_msg, msg_len,
+                                 "航点%d(%.6f,%.6f)落入禁飞区[%s](ID:%s)，禁止飞行",
+                                 wi + 1, lat, lon, as_name, as_id);
+                }
+            }
+            free(plats); free(plons);
+        }
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    cJSON_Delete(wps);
+    return found ? 1 : 0;
+}
+
+/* 实时空域违规检查：检查单点是否落入当前生效的禁飞区或限飞区。
+ * 禁飞区优先：若同时命中禁飞区和限飞区，返回禁飞区。
+ * 返回: 0=无冲突, 1=禁飞区, 2=限飞区, <0=错误 */
+int db_airspace_check_violation(double lat, double lon,
+                                int *out_as_id, char *out_name, size_t name_len)
+{
+    if (!g_conn) return -1;
+    /* 查询当前生效的禁飞区+限飞区（危险区不触发告警） */
+    const char *sql =
+        "SELECT id,name,type,polygon::text FROM airspaces "
+        "WHERE type IN ('prohibited','restricted') "
+        "AND start_time <= now() AND (end_time IS NULL OR end_time >= now())";
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int result = 0;  /* 0=无冲突 */
+    if (PQresultStatus(r) == PGRES_TUPLES_OK) {
+        int n = PQntuples(r);
+        int found_prohibited = 0, found_restricted = 0;
+        int hit_id = 0;
+        char hit_name[128] = {0};
+        for (int i = 0; i < n; i++) {
+            const char *as_type = PQgetvalue(r, i, 2);
+            const char *poly_s  = PQgetvalue(r, i, 3);
+            cJSON *poly = cJSON_Parse(poly_s);
+            if (!poly || !cJSON_IsArray(poly)) { if (poly) cJSON_Delete(poly); continue; }
+            int n_poly = cJSON_GetArraySize(poly);
+            if (n_poly < 3) { cJSON_Delete(poly); continue; }
+
+            double *plats = malloc(n_poly * sizeof(double));
+            double *plons = malloc(n_poly * sizeof(double));
+            if (!plats || !plons) { free(plats); free(plons); cJSON_Delete(poly); continue; }
+            for (int k = 0; k < n_poly; k++) {
+                cJSON *pt = cJSON_GetArrayItem(poly, k);
+                cJSON *jlat = cJSON_GetObjectItem(pt, "lat");
+                cJSON *jlon = cJSON_GetObjectItem(pt, "lon");
+                plats[k] = jlat ? jlat->valuedouble : 0;
+                plons[k] = jlon ? jlon->valuedouble : 0;
+            }
+            cJSON_Delete(poly);
+
+            if (point_in_polygon(lat, lon, plats, plons, n_poly)) {
+                if (strcmp(as_type, "prohibited") == 0) {
+                    found_prohibited = 1;
+                    hit_id = atoi(PQgetvalue(r, i, 0));
+                    snprintf(hit_name, sizeof(hit_name), "%s", PQgetvalue(r, i, 1));
+                    free(plats); free(plons);
+                    break;  /* 禁飞区优先，立即返回 */
+                } else if (!found_restricted) {
+                    found_restricted = 1;
+                    hit_id = atoi(PQgetvalue(r, i, 0));
+                    snprintf(hit_name, sizeof(hit_name), "%s", PQgetvalue(r, i, 1));
+                }
+            }
+            free(plats); free(plons);
+        }
+        result = found_prohibited ? 1 : (found_restricted ? 2 : 0);
+        if (result && out_as_id) *out_as_id = hit_id;
+        if (result && out_name && name_len > 0) snprintf(out_name, name_len, "%s", hit_name);
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return result;
+}
+
 /* ============================ 飞行器 ============================ */
 
 int db_aircraft_create(const char *icao24, const char *callsign,
@@ -495,6 +841,115 @@ int db_plan_update_status(int id, const char *status)
     PQclear(r);
     DB_UNLOCK();
     return ret;
+}
+
+/* 启动 fail-safe：后端重启后内存航迹线程已丢失，DB 里残留的 status='running'
+ * 计划既不会被 plan_scheduler 重新触发(只查 scheduled)，也无法生成航迹，
+ * 形成"幽灵 running"(显示运行中但无线程/无报文)。启动时统一重置为 'stopped'，
+ * 让用户在 Plans.vue 看到真实状态并决定重新启动或终止。返回受影响行数。 */
+int db_plan_reset_stale_running(void)
+{
+    if (!g_conn) return -1;
+    const char *sql =
+        "UPDATE flight_plans SET status='stopped', updated_at=now() WHERE status='running'";
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int n = -1;
+    if (PQresultStatus(r) == PGRES_COMMAND_OK)
+        n = atoi(PQcmdTuples(r));
+    PQclear(r);
+    DB_UNLOCK();
+    return n;
+}
+
+/* 调度：写 start_time + status='scheduled'，允许从任意非 running 状态重新调度
+ * (与"启动"按钮一致，支持 finished/stopped/terminated 计划重跑)。
+ * 返回 0=更新成功，-1=计划不存在/正在运行/SQL错误 */
+int db_plan_update_schedule(int id, const char *start_time)
+{
+    if (!g_conn || !start_time) return -1;
+    char *e = esc(start_time);
+    char sql[256];
+    snprintf(sql, sizeof(sql),
+             "UPDATE flight_plans SET start_time='%s', status='scheduled', updated_at=now() "
+             "WHERE id=%d AND status != 'running'", e, id);
+    free(e);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int ret = -1;
+    if (PQresultStatus(r) == PGRES_COMMAND_OK) {
+        /* 必须检查受影响行数：0 行(计划不存在或正在运行)时 COMMAND_OK 仍为真 */
+        ret = (atoi(PQcmdTuples(r)) > 0) ? 0 : -1;
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return ret;
+}
+
+/* 取消调度：status 回 'created'，保留 start_time 便于再次调度 */
+int db_plan_unschedule(int id)
+{
+    if (!g_conn) return -1;
+    char sql[256];
+    snprintf(sql, sizeof(sql),
+             "UPDATE flight_plans SET status='created', updated_at=now() "
+             "WHERE id=%d AND status='scheduled'", id);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int ret = (PQresultStatus(r) == PGRES_COMMAND_OK) ? 0 : -1;
+    PQclear(r);
+    DB_UNLOCK();
+    return ret;
+}
+
+/* 查询所有 status='scheduled' 计划，返回 JSON 数组 [{id, start_epoch}]，caller 释放 */
+char *db_plan_list_scheduled(void)
+{
+    if (!g_conn) return NULL;
+    /* start_time 是无时区 TIMESTAMP，存的是本地(Asia/Shanghai)时间串；
+     * PostgreSQL 会话时区若为 UTC，extract(epoch from start_time) 会偏 8 小时。
+     * 用 AT TIME ZONE 'Asia/Shanghai' 显式声明时间串时区，得到与 time(NULL)(UTC epoch) 一致的值。 */
+    const char *sql =
+        "SELECT id, extract(epoch from start_time AT TIME ZONE 'Asia/Shanghai') "
+        "FROM flight_plans WHERE status='scheduled' ORDER BY id";
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    char *out = NULL;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK) {
+        int n = PQntuples(r);
+        size_t cap = 1024; out = malloc(cap); size_t off = 0;
+        off += snprintf(out + off, cap - off, "[");
+        for (int i = 0; i < n; i++) {
+            char buf[128];
+            const char *ids = PQgetvalue(r, i, 0);
+            const char *eps = PQgetvalue(r, i, 1);
+            int m = snprintf(buf, sizeof(buf), "%s{\"id\":%s,\"start_epoch\":%s}",
+                             i ? "," : "", ids, eps);
+            while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
+            memcpy(out + off, buf, m); off += m;
+        }
+        off += snprintf(out + off, cap - off, "]");
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return out;
+}
+
+/* 原子抢占：UPDATE status='running' WHERE id=? AND status='scheduled' RETURNING id
+ * 防止调度线程多轮询周期内或与手动 h_plan_start 重复触发同一计划 */
+int db_plan_claim_scheduled(int id)
+{
+    if (!g_conn) return -1;
+    char sql[256];
+    snprintf(sql, sizeof(sql),
+             "UPDATE flight_plans SET status='running', updated_at=now() "
+             "WHERE id=%d AND status='scheduled' RETURNING id", id);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int claimed = (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) ? 1 : 0;
+    PQclear(r);
+    DB_UNLOCK();
+    return claimed;
 }
 
 char *db_plan_list(int user_id)
@@ -840,6 +1295,21 @@ int db_alert_resolve(int flight_plan_id, const char *type)
     return ret;
 }
 
+int db_alert_resolve_by_id(int alert_id)
+{
+    if (!g_conn || alert_id <= 0) return -1;
+    char sql[256];
+    snprintf(sql, sizeof(sql),
+             "UPDATE alerts SET status='resolved', resolved_at=now() "
+             "WHERE id=%d AND status='active'", alert_id);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int ret = (PQresultStatus(r) == PGRES_COMMAND_OK) ? 0 : -1;
+    PQclear(r);
+    DB_UNLOCK();
+    return ret;
+}
+
 char *db_alert_list_active(void)
 {
     if (!g_conn) return NULL;
@@ -877,13 +1347,15 @@ char *db_alert_list_active(void)
 
 char *db_alert_list(int user_id)
 {
+    /* 实时预警：flight_plan_id IS NULL（来自 mqtt 真实 ADSB 低空告警等，与飞行计划无关）
+     * user_id 参数保留兼容，实时预警与用户无关，全部返回 */
+    (void)user_id;
     if (!g_conn) return NULL;
     char sql[512];
     snprintf(sql, sizeof(sql),
              "SELECT a.id,a.flight_plan_id,a.alert_type,a.severity,a.message,"
              "a.latitude,a.longitude,a.altitude,to_char(a.created_at,'YYYY-MM-DD HH24:MI:SS') "
-             "FROM alerts a LEFT JOIN flight_plans p ON p.id=a.flight_plan_id "
-             "WHERE p.user_id=%d OR a.flight_plan_id IS NULL ORDER BY a.id DESC", user_id);
+             "FROM alerts a WHERE a.flight_plan_id IS NULL ORDER BY a.id DESC");
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
     char *out = NULL;
@@ -902,6 +1374,59 @@ char *db_alert_list(int user_id)
                 PQgetvalue(r,i,3), e_msg, PQgetvalue(r,i,5), PQgetvalue(r,i,6),
                 PQgetvalue(r,i,7), PQgetvalue(r,i,8));
             free(e_msg);
+            while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
+            memcpy(out+off, buf, m); off += m;
+        }
+        off += snprintf(out+off, cap-off, "]");
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return out;
+}
+
+/* 仿真告警：flight_plan_id IS NOT NULL（来自 track_generator/alerts 监控线程，关联飞行计划）
+ * JOIN flight_plans 取计划名称与状态，按 user_id 过滤该用户的计划 */
+char *db_alert_list_sim(int user_id)
+{
+    if (!g_conn) return NULL;
+    char sql[768];
+    snprintf(sql, sizeof(sql),
+             "SELECT a.id,a.flight_plan_id,p.name,a.alert_type,a.severity,a.message,"
+             "a.latitude,a.longitude,a.altitude,a.status,"
+             "to_char(a.created_at,'YYYY-MM-DD HH24:MI:SS'),"
+             "to_char(a.resolved_at,'YYYY-MM-DD HH24:MI:SS') "
+             "FROM alerts a JOIN flight_plans p ON p.id=a.flight_plan_id "
+             "WHERE p.user_id=%d ORDER BY a.id DESC", user_id);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    char *out = NULL;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK) {
+        int n = PQntuples(r);
+        size_t cap = 4096; out = malloc(cap); size_t off = 0;
+        off += snprintf(out+off, cap-off, "[");
+        for (int i = 0; i < n; i++) {
+            /* 列序: 0=id 1=flight_plan_id 2=plan_name 3=alert_type 4=severity
+             *       5=message 6=lat 7=lon 8=alt 9=status 10=created_at 11=resolved_at */
+            char *e_msg  = esc(PQgetvalue(r,i,5));
+            char *e_name = esc(PQgetvalue(r,i,2));
+            const char *fp = PQgetisnull(r,i,1) ? "null" : PQgetvalue(r,i,1);
+            /* resolved_at: NULL→字面量 null；非 NULL→带引号的时间戳字符串 */
+            char ra_val[80];
+            if (PQgetisnull(r,i,11)) {
+                strcpy(ra_val, "null");
+            } else {
+                snprintf(ra_val, sizeof(ra_val), "\"%s\"", PQgetvalue(r,i,11));
+            }
+            char buf[1280];
+            int m = snprintf(buf, sizeof(buf),
+                "%s{\"id\":%s,\"flight_plan_id\":%s,\"plan_name\":\"%s\",\"type\":\"%s\","
+                "\"severity\":\"%s\",\"message\":\"%s\",\"lat\":%s,\"lon\":%s,\"alt\":%s,"
+                "\"status\":\"%s\",\"created_at\":\"%s\",\"resolved_at\":%s}",
+                i ? "," : "", PQgetvalue(r,i,0), fp, e_name, PQgetvalue(r,i,3),
+                PQgetvalue(r,i,4), e_msg, PQgetvalue(r,i,6),
+                PQgetvalue(r,i,7), PQgetvalue(r,i,8), PQgetvalue(r,i,9),
+                PQgetvalue(r,i,10), ra_val);
+            free(e_msg); free(e_name);
             while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
             memcpy(out+off, buf, m); off += m;
         }
