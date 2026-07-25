@@ -1,0 +1,146 @@
+#ifndef GENTRACK_SIM_ENGINE_H
+#define GENTRACK_SIM_ENGINE_H
+
+/* sim_engine.h —— 飞行仿真引擎
+ *
+ * 将原纯前端 Simulation.vue 的位置计算/冲突预扫描/空域入侵检测整体迁移到后端：
+ *   - 每用户独立会话(SimSession)，按 user_id 索引，互不干扰
+ *   - 单引擎线程遍历所有会话，推进虚拟时钟(100ms) + 检测告警(500ms) + GC(60s)
+ *   - 两类仿真告警都写 alerts 表(flight_plan_id 非 NULL)：
+ *       1) plan-vs-plan 间隔冲突(水平<10km 且 高度差<300m) → sep_horizontal/critical
+ *       2) 空域入侵(禁飞区/限飞区) → airspace_prohibited/critical 或 airspace_restricted/warning
+ *   - 与真实航迹(track_generator/alerts)严格隔离：仿真绝不调 track_start/alerts_update_position
+ *
+ * 几何函数复用 geo_shared.h(gc_distance/gc_interpolate/bearing/parse_waypoints/
+ * route_length/project_along_route)，DB 函数复用 db_plan_get_sim_detail/db_adsb_list_asc/
+ * db_airspace_check_violation/db_alert_create/db_alert_resolve。
+ */
+
+#include "track_generator.h"   /* Waypoint */
+#include <pthread.h>
+#include <time.h>
+
+#define SIM_MAX_SESSIONS        64     /* 同时活跃用户上限 */
+#define SIM_MAX_PLANS_PER_SESS  64
+#define SIM_MAX_WAYPOINTS      256
+#define SIM_MAX_CONFLICTS      256
+#define SIM_MAX_HISTORY     100000     /* db_adsb_list_asc limit 上限 */
+#define SIM_DAY_S            86400
+#define SIM_CONFLICT_HORZ_M  10000.0   /* 与 alerts.h ALERT_SEP_HORIZONTAL_M 一致 */
+#define SIM_CONFLICT_VERT_M    300.0   /* 与 alerts.h ALERT_SEP_VERTICAL_M 一致 */
+#define SIM_PRESCAN_STEP_S     30.0
+#define SIM_SESSION_TIMEOUT_S 1800     /* 30min 无活动回收 */
+
+/* 仿真告警类型索引(active_alerts 第二维) */
+enum {
+    SIM_AT_SEP_H = 0,           /* 间隔冲突(critical)，仅在 min(plan_a,plan_b) 侧写 */
+    SIM_AT_AIR_PROHIBITED = 1,  /* 禁飞区入侵(critical) */
+    SIM_AT_AIR_RESTRICTED = 2,  /* 限飞区入侵(warning) */
+    SIM_AT_COUNT = 3
+};
+
+/* 单个航迹点(回放模式的历史点 / 计算输出的当前位置) */
+typedef struct {
+    double lat, lon, alt, vel, heading, ts;
+} SimPoint;
+
+/* 单个计划的上下文(buildContext 的 C 版本) */
+typedef struct {
+    int    plan_id;
+    int    route_id;
+    int    aircraft_id;
+    int    flight_altitude;
+    int    flight_speed;
+    char   direction[16];        /* forward / reverse */
+    char   plan_name[64];
+    char   callsign[32];
+    char   icao24[16];
+    char   aircraft_category[32];
+    int    mode;                 /* 0=projection 1=replay */
+    Waypoint wps[SIM_MAX_WAYPOINTS];
+    int    n_wp;
+    double route_len;            /* 米 */
+    SimPoint *history;           /* replay 模式历史点(动态分配) */
+    int    history_len;
+    double bar_start_sec;        /* 当天 0 点起的秒数 [0,86400) */
+    double bar_duration_sec;     /* 飞行时长(秒) */
+    int    color_idx;
+    char   color_hex[8];         /* "#67c23a" */
+} SimPlanCtx;
+
+/* 冲突段(scanPair 的 C 版本) */
+typedef struct {
+    int    plan_a, plan_b;
+    char   name_a[64], name_b[64];
+    char   color_a[8], color_b[8];
+    double start_sec, end_sec;
+    double min_dist, min_alt_diff;
+    double duration_sec;
+} SimConflict;
+
+/* 活跃告警去重状态(内存) */
+typedef struct {
+    int    active;
+    int    paired_plan_id;       /* sep_h: 对侧 plan_id */
+    char   airspace_name[128];   /* 空域告警: 命中的空域名 */
+    int    airspace_id;
+} SimActiveAlert;
+
+/* 用户仿真会话 */
+typedef struct {
+    int             in_use;
+    int             user_id;
+    pthread_mutex_t mtx;         /* 每会话独立锁，API 线程与引擎线程竞争 */
+    SimPlanCtx      plans[SIM_MAX_PLANS_PER_SESS];
+    int             n_plans;
+    int             playing;
+    int             speed;
+    double          virtual_time;
+    double          last_real_ts;  /* 上次推进的 wall clock(秒) */
+    SimConflict     conflicts[SIM_MAX_CONFLICTS];
+    int             n_conflicts;
+    SimActiveAlert  active_alerts[SIM_MAX_PLANS_PER_SESS][SIM_AT_COUNT];
+    time_t          last_active;   /* GC 用 */
+} SimSession;
+
+/* select 接口的入参(由 HTTP handler 解析 JSON 后填充) */
+typedef struct {
+    int  plan_id;
+    char start_time[32];         /* "YYYY-MM-DD HH:MM:SS" 或空串(用 plan.start_time) */
+} SimSelectItem;
+
+/* ---------- 启停(由 main.c 调用) ---------- */
+/* 启动仿真引擎线程，并调 db_alert_resolve_all_sim_active 清理重启残留。
+ * 返回 0=成功, -1=失败 */
+int  sim_engine_start(void);
+void sim_engine_stop(void);
+
+/* ---------- 会话 API(由 HTTP handler 调用) ---------- */
+/* 替换式选择计划集：重建 plans[]，free 旧 history，resolve 旧告警。
+ * start_times 可空(NULL 表示用 plan.start_time)。
+ * 返回 0=成功, -1=参数/内存错误, -2=计划数超上限 */
+int  sim_session_select(int user_id, const SimSelectItem *items, int n_items);
+
+/* 播放：speed<=0 时保持原 speed；playing=1，重置 last_real_ts */
+void sim_session_play(int user_id, int speed);
+/* 暂停 */
+void sim_session_pause(int user_id);
+/* 重置：virtual_time=0 + 停 + resolve 所有仿真告警 */
+void sim_session_reset(int user_id);
+/* 跳转：vt 裁剪到 [0,SIM_DAY_S] */
+void sim_session_seek(int user_id, double vt);
+/* 调速 */
+void sim_session_set_speed(int user_id, int speed);
+/* 销毁会话：free history + resolve 告警 + in_use=0 */
+void sim_session_clear(int user_id);
+
+/* 触发冲突预扫描：同步返回 conflicts JSON 字符串(caller 释放)。
+ * 失败返回 NULL。JSON 格式对齐前端 scanPair 输出。 */
+char *sim_session_prescan(int user_id);
+
+/* 主轮询端点：同步返回 state JSON 字符串(caller 释放)。
+ * 包含 virtual_time/playing/speed/display_tracks/plan_bars/conflicts/alert_plan_ids。
+ * 失败返回 NULL。 */
+char *sim_session_state(int user_id);
+
+#endif /* GENTRACK_SIM_ENGINE_H */

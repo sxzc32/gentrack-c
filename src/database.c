@@ -1316,6 +1316,104 @@ int db_alert_resolve_by_id(int alert_id)
     return ret;
 }
 
+/* 将所有仿真活跃告警标记恢复(服务重启兜底)，返回影响行数 */
+int db_alert_resolve_all_sim_active(void)
+{
+    if (!g_conn) return -1;
+    const char *sql =
+        "UPDATE alerts SET status='resolved', resolved_at=now() "
+        "WHERE flight_plan_id IS NOT NULL AND status='active'";
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int n = (PQresultStatus(r) == PGRES_COMMAND_OK) ? atoi(PQcmdTuples(r)) : 0;
+    PQclear(r);
+    DB_UNLOCK();
+    return n;
+}
+
+/* 同 db_adsb_list 但 ASC 排序(仿真回放模式用，避免反转10w条) */
+char *db_adsb_list_asc(int flight_plan_id, int limit)
+{
+    if (!g_conn) return NULL;
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "SELECT id,icao24,callsign,latitude,longitude,altitude,velocity,heading,"
+             "vertical_rate,timestamp,encode(raw_message,'hex'),direction,to_char(created_at,'YYYY-MM-DD HH24:MI:SS') "
+             "FROM adsb_messages WHERE flight_plan_id=%d ORDER BY timestamp ASC LIMIT %d",
+             flight_plan_id, limit);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    char *out = NULL;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK) {
+        int n = PQntuples(r);
+        size_t cap = 8192; out = malloc(cap); size_t off = 0;
+        off += snprintf(out+off, cap-off, "[");
+        for (int i = 0; i < n; i++) {
+            char *e_raw = esc(PQgetvalue(r,i,10));
+            char buf[1024];
+            int m = snprintf(buf, sizeof(buf),
+                "%s{\"id\":%s,\"icao24\":\"%s\",\"callsign\":\"%s\",\"lat\":%s,\"lon\":%s,"
+                "\"alt\":%s,\"vel\":%s,\"heading\":%s,\"vrate\":%s,\"ts\":%s,"
+                "\"raw_message\":\"%s\",\"direction\":\"%s\",\"created_at\":\"%s\"}",
+                i ? "," : "", PQgetvalue(r,i,0), PQgetvalue(r,i,1), PQgetvalue(r,i,2),
+                PQgetvalue(r,i,3), PQgetvalue(r,i,4), PQgetvalue(r,i,5), PQgetvalue(r,i,6),
+                PQgetvalue(r,i,7), PQgetvalue(r,i,8), PQgetvalue(r,i,9),
+                e_raw, PQgetvalue(r,i,11), PQgetvalue(r,i,12));
+            free(e_raw);
+            while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
+            memcpy(out+off, buf, m); off += m;
+        }
+        off += snprintf(out+off, cap-off, "]");
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return out;
+}
+
+/* 仿真专用: 一次性 JOIN 取出构建 SimPlanCtx 所需全部字段 */
+int db_plan_get_sim_detail(int plan_id,
+                           char *out_name, size_t s_name,
+                           int *out_aircraft_id, int *out_route_id,
+                           char *out_start_time, size_t s_st,
+                           char *out_icao24, size_t s_ic,
+                           char *out_callsign, size_t s_cs,
+                           char *out_aircraft_category, size_t s_cat,
+                           int *out_flight_altitude, int *out_flight_speed,
+                           char *out_waypoints, size_t s_wps,
+                           char *out_direction, size_t s_dir)
+{
+    if (!g_conn) return -1;
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "SELECT p.name,p.aircraft_id,p.route_id,"
+             "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
+             "a.icao24,a.callsign,a.aircraft_category,"
+             "p.flight_altitude,p.flight_speed,r.waypoints::text,p.direction "
+             "FROM flight_plans p JOIN aircrafts a ON a.id=p.aircraft_id "
+             "LEFT JOIN routes r ON r.id=p.route_id WHERE p.id=%d", plan_id);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int ret = -1;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) {
+        if (out_name)      snprintf(out_name, s_name, "%s", PQgetvalue(r,0,0));
+        if (out_aircraft_id) *out_aircraft_id = atoi(PQgetvalue(r,0,1));
+        if (out_route_id)    *out_route_id    = atoi(PQgetvalue(r,0,2));
+        if (out_start_time)  snprintf(out_start_time, s_st, "%s", PQgetvalue(r,0,3));
+        if (out_icao24)      snprintf(out_icao24, s_ic, "%s", PQgetvalue(r,0,4));
+        if (out_callsign)    snprintf(out_callsign, s_cs, "%s", PQgetvalue(r,0,5));
+        if (out_aircraft_category) snprintf(out_aircraft_category, s_cat, "%s",
+                                            PQgetisnull(r,0,6) ? "fixed_wing" : PQgetvalue(r,0,6));
+        if (out_flight_altitude) *out_flight_altitude = atoi(PQgetvalue(r,0,7));
+        if (out_flight_speed)    *out_flight_speed    = atoi(PQgetvalue(r,0,8));
+        if (out_waypoints)   snprintf(out_waypoints, s_wps, "%s", PQgetisnull(r,0,9) ? "[]" : PQgetvalue(r,0,9));
+        if (out_direction)   snprintf(out_direction, s_dir, "%s", PQgetisnull(r,0,10) ? "forward" : PQgetvalue(r,0,10));
+        ret = 0;
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return ret;
+}
+
 char *db_alert_list_active(void)
 {
     if (!g_conn) return NULL;

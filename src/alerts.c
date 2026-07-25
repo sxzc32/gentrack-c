@@ -12,6 +12,7 @@
 #define _GNU_SOURCE
 #include "alerts.h"
 #include "database.h"
+#include "geo_shared.h"
 #include "websocket_server.h"
 
 #include <stdio.h>
@@ -58,32 +59,8 @@ static pthread_mutex_t g_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t g_monitor_tid = 0;
 static int g_monitor_running = 0;
 
-/* ---------- 几何工具 ---------- */
-
-static double deg2rad(double d) { return d * M_PI / 180.0; }
-static double rad2deg(double r) { return r * 180.0 / M_PI; }
-
-/* 两点间大圆距离(米) */
-static double gc_distance(double lat1, double lon1, double lat2, double lon2)
-{
-    double dlat = deg2rad(lat2 - lat1);
-    double dlon = deg2rad(lon2 - lon1);
-    double a = sin(dlat/2)*sin(dlat/2) +
-               cos(deg2rad(lat1))*cos(deg2rad(lat2))*sin(dlon/2)*sin(dlon/2);
-    return R_EARTH * 2 * atan2(sqrt(a), sqrt(1-a));
-}
-
-/* 航向角(度) p1->p2 */
-static double bearing(double lat1, double lon1, double lat2, double lon2)
-{
-    double phi1 = deg2rad(lat1), phi2 = deg2rad(lat2);
-    double dl = deg2rad(lon2 - lon1);
-    double y = sin(dl) * cos(phi2);
-    double x = cos(phi1)*sin(phi2) - sin(phi1)*cos(phi2)*cos(dl);
-    return rad2deg(fmod(atan2(y, x) + 2*M_PI, 2*M_PI));
-}
-
-/* 点到航线段(大圆)的近似垂直距离(米)：取交叉距离与到两端点距离的最小值 */
+/* 点到航线段(大圆)的近似垂直距离(米)：取交叉距离与到两端点距离的最小值
+ * gc_distance/bearing/geo_deg2rad 来自 geo_shared.h，R_EARTH 在本文件 L26 定义 */
 static double point_to_route_distance(double lat, double lon,
                                       const Waypoint *wps, int n_wp)
 {
@@ -98,7 +75,7 @@ static double point_to_route_distance(double lat, double lon,
         double d13 = gc_distance(wps[i].lat, wps[i].lon, lat, lon);
         double t13 = bearing(wps[i].lat, wps[i].lon, lat, lon);
         double t12 = bearing(wps[i].lat, wps[i].lon, wps[i+1].lat, wps[i+1].lon);
-        double dxt = fabs(asin(sin(d13 / R_EARTH) * sin(deg2rad(t13 - t12)))) * R_EARTH;
+        double dxt = fabs(asin(sin(d13 / R_EARTH) * sin(geo_deg2rad(t13 - t12)))) * R_EARTH;
         if (dxt < best) best = dxt;
     }
     return best;

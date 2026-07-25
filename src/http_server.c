@@ -8,6 +8,7 @@
 #include "track_generator.h"
 #include "mqtt_client.h"
 #include "websocket_server.h"
+#include "sim_engine.h"
 
 #include <microhttpd.h>
 #include <cJSON.h>
@@ -695,6 +696,164 @@ static struct MHD_Response *h_alert_sim_resolve(ConnState *st, struct MHD_Connec
     return ok_response(out_status, NULL);
 }
 
+/* ---------- 飞行仿真(计划仿真) ---------- */
+
+/* POST /api/sim/select {plan_ids:[], start_times:{"<pid>":"YYYY-MM-DD HH:MM:SS"}} */
+static struct MHD_Response *h_sim_select(ConnState *st, struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    cJSON *root = parse_json_body(st, &resp, out_status);
+    if (!root) return resp;
+    cJSON *ids = cJSON_GetObjectItem(root, "plan_ids");
+    cJSON *sts = cJSON_GetObjectItem(root, "start_times");
+    if (!ids || !cJSON_IsArray(ids)) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "plan_ids 数组不能为空", out_status);
+    }
+    int n = cJSON_GetArraySize(ids);
+    if (n > SIM_MAX_PLANS_PER_SESS) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "参与计划数超上限", out_status);
+    }
+    SimSelectItem *items = NULL;
+    if (n > 0) items = calloc(n, sizeof(SimSelectItem));
+    int n_valid = 0;
+    for (int i = 0; i < n; i++) {
+        cJSON *it = cJSON_GetArrayItem(ids, i);
+        if (!it || !cJSON_IsNumber(it)) continue;
+        int pid = it->valueint;
+        if (pid <= 0) continue;
+        items[n_valid].plan_id = pid;
+        /* 查 start_times["<pid>"] */
+        if (sts && cJSON_IsObject(sts)) {
+            char key[32];
+            snprintf(key, sizeof(key), "%d", pid);
+            cJSON *v = cJSON_GetObjectItem(sts, key);
+            if (v && cJSON_IsString(v) && v->valuestring[0]) {
+                snprintf(items[n_valid].start_time, sizeof(items[n_valid].start_time),
+                         "%s", v->valuestring);
+            }
+        }
+        n_valid++;
+    }
+    int rc = sim_session_select(uid, items, n_valid);
+    free(items);
+    cJSON_Delete(root);
+    if (rc == -2) return err_response(400, 400, "参与计划数超上限", out_status);
+    if (rc != 0)  return err_response(500, 500, "选择计划失败", out_status);
+    return ok_response(out_status, NULL);
+}
+
+/* POST /api/sim/play {speed?:int} */
+static struct MHD_Response *h_sim_play(ConnState *st, struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    int speed = 0;
+    /* play 可不带 body */
+    if (st->body && st->body_len > 0) {
+        cJSON *root = parse_json_body(st, NULL, NULL);
+        if (root) {
+            speed = jint(root, "speed", 0);
+            cJSON_Delete(root);
+        }
+    }
+    sim_session_play(uid, speed);
+    return ok_response(out_status, NULL);
+}
+
+/* POST /api/sim/pause */
+static struct MHD_Response *h_sim_pause(struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    sim_session_pause(uid);
+    return ok_response(out_status, NULL);
+}
+
+/* POST /api/sim/reset */
+static struct MHD_Response *h_sim_reset(struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    sim_session_reset(uid);
+    return ok_response(out_status, NULL);
+}
+
+/* POST /api/sim/seek {virtual_time:double} */
+static struct MHD_Response *h_sim_seek(ConnState *st, struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    cJSON *root = parse_json_body(st, &resp, out_status);
+    if (!root) return resp;
+    cJSON *jvt = cJSON_GetObjectItem(root, "virtual_time");
+    if (!jvt || !cJSON_IsNumber(jvt)) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "virtual_time 不能为空", out_status);
+    }
+    sim_session_seek(uid, jvt->valuedouble);
+    cJSON_Delete(root);
+    return ok_response(out_status, NULL);
+}
+
+/* POST /api/sim/speed {speed:int} */
+static struct MHD_Response *h_sim_speed(ConnState *st, struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    cJSON *root = parse_json_body(st, &resp, out_status);
+    if (!root) return resp;
+    int speed = jint(root, "speed", 4);
+    if (speed <= 0) speed = 1;
+    sim_session_set_speed(uid, speed);
+    cJSON_Delete(root);
+    return ok_response(out_status, NULL);
+}
+
+/* POST /api/sim/prescan → 同步返回 conflicts */
+static struct MHD_Response *h_sim_prescan(struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    char *s = sim_session_prescan(uid);
+    if (!s) s = strdup("[]");
+    cJSON *data = cJSON_Parse(s);
+    free(s);
+    return ok_response(out_status, data);
+}
+
+/* POST /api/sim/clear */
+static struct MHD_Response *h_sim_clear(struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    sim_session_clear(uid);
+    return ok_response(out_status, NULL);
+}
+
+/* GET /api/sim/state → 主轮询端点 */
+static struct MHD_Response *h_sim_state(struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    char *s = sim_session_state(uid);
+    if (!s) s = strdup("{}");
+    cJSON *data = cJSON_Parse(s);
+    free(s);
+    return ok_response(out_status, data);
+}
+
 /* ---------- 路由分发 ---------- */
 
 /* 解析路径中的数字 id：/api/routes/123 -> 123，匹配则返回 1 */
@@ -861,6 +1020,26 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
         return h_alert_sim_create(st, conn, out_status);
     if (strcmp(url, "/api/alerts/sim/resolve") == 0 && strcasecmp(method, "POST") == 0)
         return h_alert_sim_resolve(st, conn, out_status);
+
+    /* 飞行仿真(计划仿真) —— 整体迁移到后端的仿真引擎 */
+    if (strcmp(url, "/api/sim/select") == 0 && strcasecmp(method, "POST") == 0)
+        return h_sim_select(st, conn, out_status);
+    if (strcmp(url, "/api/sim/play") == 0 && strcasecmp(method, "POST") == 0)
+        return h_sim_play(st, conn, out_status);
+    if (strcmp(url, "/api/sim/pause") == 0 && strcasecmp(method, "POST") == 0)
+        return h_sim_pause(conn, out_status);
+    if (strcmp(url, "/api/sim/reset") == 0 && strcasecmp(method, "POST") == 0)
+        return h_sim_reset(conn, out_status);
+    if (strcmp(url, "/api/sim/seek") == 0 && strcasecmp(method, "POST") == 0)
+        return h_sim_seek(st, conn, out_status);
+    if (strcmp(url, "/api/sim/speed") == 0 && strcasecmp(method, "POST") == 0)
+        return h_sim_speed(st, conn, out_status);
+    if (strcmp(url, "/api/sim/prescan") == 0 && strcasecmp(method, "POST") == 0)
+        return h_sim_prescan(conn, out_status);
+    if (strcmp(url, "/api/sim/clear") == 0 && strcasecmp(method, "POST") == 0)
+        return h_sim_clear(conn, out_status);
+    if (strcmp(url, "/api/sim/state") == 0 && strcasecmp(method, "GET") == 0)
+        return h_sim_state(conn, out_status);
 
     return err_response(404, 404, "接口不存在", out_status);
 }

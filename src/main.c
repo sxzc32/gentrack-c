@@ -8,6 +8,7 @@
 #include "track_generator.h"
 #include "alerts.h"
 #include "plan_scheduler.h"
+#include "sim_engine.h"
 
 #include <signal.h>
 #include <stdio.h>
@@ -98,6 +99,12 @@ int main(void)
         fprintf(stderr, "[main] 计划调度线程启动失败（非致命）\n");
     }
 
+    /* 仿真引擎线程：飞行仿真逻辑(位置计算/冲突预扫描/空域入侵检测)整体后端化。
+     * 启动时调 db_alert_resolve_all_sim_active 清理重启残留的仿真活跃告警。 */
+    if (sim_engine_start() != 0) {
+        fprintf(stderr, "[main] 仿真引擎线程启动失败（非致命）\n");
+    }
+
     printf("[main] 服务就绪：\n");
     printf("  - HTTP REST : http://0.0.0.0:%d\n", g_config.http_port);
     printf("  - WebSocket : ws://0.0.0.0:%d\n", g_config.ws_port);
@@ -132,6 +139,17 @@ int main(void)
     printf("  POST   /api/adsb                  手动发送ADSB报文\n");
     printf("  GET    /api/alerts                预警列表\n");
     printf("  GET    /api/alerts/active         活跃告警(标牌闪烁)\n");
+    printf("  GET    /api/alerts/simulation     仿真告警列表\n");
+    printf("  --- 飞行仿真(计划仿真) ---\n");
+    printf("  POST   /api/sim/select            选择参与仿真的计划集\n");
+    printf("  POST   /api/sim/play              播放(可选 speed)\n");
+    printf("  POST   /api/sim/pause             暂停\n");
+    printf("  POST   /api/sim/reset             重置(virtual_time=0)\n");
+    printf("  POST   /api/sim/seek              跳转 {virtual_time}\n");
+    printf("  POST   /api/sim/speed             调速 {speed}\n");
+    printf("  POST   /api/sim/prescan           冲突预扫描(同步返回)\n");
+    printf("  POST   /api/sim/clear             销毁会话\n");
+    printf("  GET    /api/sim/state             主轮询端点(200ms)\n");
 
     while (g_running) {
         sleep(1);
@@ -139,6 +157,7 @@ int main(void)
 
     printf("[main] 收到退出信号，正在关闭...\n");
     http_server_stop();
+    sim_engine_stop();
     alerts_monitor_stop();
     plan_scheduler_stop();
     track_stop_all();

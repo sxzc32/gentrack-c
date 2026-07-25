@@ -1,0 +1,987 @@
+/* sim_engine.c —— 飞行仿真引擎实现
+ *
+ * 单引擎线程遍历所有活跃会话(SimSession)，按 user_id 索引：
+ *   - 100ms 周期：推进 playing 会话的 virtual_time
+ *   - 500ms 周期：检测 plan-vs-plan 间隔冲突 + 空域入侵，写/恢复仿真告警
+ *   - 60s  周期：GC 超时会话(30min 无活动)
+ *
+ * 持锁原则：引擎线程对每会话短暂加锁(仅推进 vt+快照位置+更新 active_alerts)，
+ * DB 调用(db_alert_create/resolve/db_airspace_check_violation)在锁外执行。
+ *
+ * 与真实航迹(track_generator/alerts)严格隔离：仿真告警只写 alerts 表
+ * (flight_plan_id 非 NULL)，绝不调 track_start/alerts_update_position/alert_check_track。
+ */
+
+#define _GNU_SOURCE
+#include "sim_engine.h"
+#include "database.h"
+#include "geo_shared.h"
+
+#include <cJSON.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/time.h>
+
+/* 航迹颜色调色板(与前端 Simulation.vue TRACK_COLORS 一致) */
+static const char *SIM_TRACK_COLORS[] = {
+    "#67c23a", "#409eff", "#e6a23c", "#f56c6c",
+    "#9c27b0", "#00bcd4", "#ff9800", "#3f51b5",
+    "#795548", "#607d8b", "#cddc39", "#ff5722"
+};
+#define SIM_COLOR_N (int)(sizeof(SIM_TRACK_COLORS)/sizeof(SIM_TRACK_COLORS[0]))
+
+/* 告警类型名(对应 alerts 表 alert_type 字段) */
+static const char *SIM_ALERT_TYPE_NAME[SIM_AT_COUNT] = {
+    "sep_horizontal", "airspace_prohibited", "airspace_restricted"
+};
+static const char *SIM_ALERT_SEVERITY[SIM_AT_COUNT] = {
+    "critical", "critical", "warning"
+};
+
+/* ---------- 全局会话表 ---------- */
+static SimSession g_sessions[SIM_MAX_SESSIONS];
+static pthread_mutex_t g_sessions_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t       g_engine_tid = 0;
+static int             g_engine_running = 0;
+
+/* ---------- 工具：wall clock 秒(双精度) ---------- */
+static double now_sec(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec + (double)tv.tv_usec / 1000000.0;
+}
+
+/* 当天 0 点的 epoch 秒 */
+static time_t today_midnight_epoch(void)
+{
+    time_t t = time(NULL);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    tmv.tm_hour = 0; tmv.tm_min = 0; tmv.tm_sec = 0;
+    return mktime(&tmv);
+}
+
+/* "YYYY-MM-DD HH:MM:SS" → epoch 秒(本地时区)，失败返回 -1 */
+static time_t parse_datetime(const char *s)
+{
+    if (!s || !s[0]) return -1;
+    struct tm tmv = {0};
+    char *ret = strptime(s, "%Y-%m-%d %H:%M:%S", &tmv);
+    if (!ret || *ret != '\0') return -1;
+    return mktime(&tmv);
+}
+
+/* ---------- 会话查找/创建 ---------- */
+
+/* 查找或创建 user_id 对应的会话，返回索引，-1=表满。
+ * 调用方持有 g_sessions_mtx。 */
+static int session_find_or_create(int user_id)
+{
+    int free_slot = -1;
+    for (int i = 0; i < SIM_MAX_SESSIONS; i++) {
+        if (g_sessions[i].in_use && g_sessions[i].user_id == user_id) return i;
+        if (!g_sessions[i].in_use && free_slot < 0) free_slot = i;
+    }
+    if (free_slot < 0) return -1;
+    SimSession *s = &g_sessions[free_slot];
+    memset(s, 0, sizeof(*s));
+    s->in_use = 1;
+    s->user_id = user_id;
+    pthread_mutex_init(&s->mtx, NULL);
+    s->speed = 4;
+    s->last_active = time(NULL);
+    return free_slot;
+}
+
+/* 查找已存在的会话，返回索引，-1=不存在(调用方持有 g_sessions_mtx) */
+static int session_find(int user_id)
+{
+    for (int i = 0; i < SIM_MAX_SESSIONS; i++)
+        if (g_sessions[i].in_use && g_sessions[i].user_id == user_id) return i;
+    return -1;
+}
+
+/* ---------- 位置计算(移植自 Simulation.vue:473-506) ---------- */
+
+/* 给定上下文与虚拟时刻(当天秒)，返回 1=有位置(out 填充)，0=超出范围 */
+static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *out)
+{
+    if (!ctx || !out) return 0;
+    if (ctx->bar_duration_sec <= 0) return 0;
+    double p = (vtime - ctx->bar_start_sec) / ctx->bar_duration_sec;
+    if (p < 0 || p > 1) return 0;
+
+    if (ctx->mode == 1 && ctx->history_len > 1) {
+        /* replay：浮点索引在历史点间大圆插值，alt/vel/heading 线性插值 */
+        int N = ctx->history_len;
+        double fIdx = p * (N - 1);
+        int i = (int)floor(fIdx);
+        if (i < 0) i = 0;
+        if (i >= N - 1) i = N - 2;
+        double f = fIdx - i;
+        const SimPoint *a = &ctx->history[i];
+        const SimPoint *b = &ctx->history[i + 1];
+        double olat, olon;
+        gc_interpolate(a->lat, a->lon, b->lat, b->lon, f, &olat, &olon);
+        out->lat = olat;
+        out->lon = olon;
+        out->alt = a->alt + (b->alt - a->alt) * f;
+        out->vel = a->vel + (b->vel - a->vel) * f;
+        out->heading = a->heading + (b->heading - a->heading) * f;
+        out->ts = vtime;
+        return 1;
+    }
+    /* projection：沿航线行进 p*route_len 米 */
+    RouteProj rp;
+    if (!project_along_route(ctx->wps, ctx->n_wp, p * ctx->route_len, &rp)) return 0;
+    out->lat = rp.lat;
+    out->lon = rp.lon;
+    out->alt = ctx->flight_altitude > 0 ? (double)ctx->flight_altitude : 3000.0;
+    out->vel = ctx->flight_speed > 0 ? (double)ctx->flight_speed : 200.0;
+    out->heading = rp.heading;
+    out->ts = vtime;
+    return 1;
+}
+
+/* ---------- 构建 SimPlanCtx(移植自 Simulation.vue:432-461) ---------- */
+
+/* 解析 db_adsb_list_asc 返回的 JSON 为 SimPoint 数组，返回点数，0=失败/空 */
+static int parse_history_json(const char *json, SimPoint **out_arr)
+{
+    *out_arr = NULL;
+    if (!json) return 0;
+    cJSON *arr = cJSON_Parse(json);
+    if (!arr || !cJSON_IsArray(arr)) { if (arr) cJSON_Delete(arr); return 0; }
+    int n = cJSON_GetArraySize(arr);
+    if (n == 0) { cJSON_Delete(arr); return 0; }
+    SimPoint *pts = calloc(n, sizeof(SimPoint));
+    if (!pts) { cJSON_Delete(arr); return 0; }
+    int cnt = 0;
+    for (int i = 0; i < n; i++) {
+        cJSON *it = cJSON_GetArrayItem(arr, i);
+        cJSON *jlat = cJSON_GetObjectItem(it, "lat");
+        cJSON *jlon = cJSON_GetObjectItem(it, "lon");
+        cJSON *jalt = cJSON_GetObjectItem(it, "alt");
+        cJSON *jvel = cJSON_GetObjectItem(it, "vel");
+        cJSON *jhdg = cJSON_GetObjectItem(it, "heading");
+        cJSON *jts  = cJSON_GetObjectItem(it, "ts");
+        if (!jlat || !jlon) continue;
+        pts[cnt].lat = jlat->valuedouble;
+        pts[cnt].lon = jlon->valuedouble;
+        pts[cnt].alt = jalt ? jalt->valuedouble : 0;
+        pts[cnt].vel = jvel ? jvel->valuedouble : 0;
+        pts[cnt].heading = jhdg ? jhdg->valuedouble : 0;
+        pts[cnt].ts = (jts && cJSON_IsNumber(jts)) ? jts->valuedouble : 0;
+        cnt++;
+    }
+    cJSON_Delete(arr);
+    *out_arr = pts;
+    return cnt;
+}
+
+/* 取当天 0 点起的秒数(可超出 [0,86400]，由调用方规范化) */
+static double sec_of_day(double epoch_sec)
+{
+    return epoch_sec - (double)today_midnight_epoch();
+}
+
+/* 构建单个计划的上下文。返回 0=成功，-1=失败。
+ * 调用方不持有任何锁(本函数做 DB 查询)。 */
+static int sim_build_plan_ctx(int plan_id, const char *start_time_override,
+                              int color_idx, SimPlanCtx *ctx)
+{
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->plan_id = plan_id;
+    ctx->color_idx = color_idx;
+    const char *hex = SIM_TRACK_COLORS[color_idx % SIM_COLOR_N];
+    snprintf(ctx->color_hex, sizeof(ctx->color_hex), "%s", hex);
+
+    /* 一次性 JOIN 取出全部字段(含 aircraft_category/route_id/name/start_time) */
+    char plan_name[64] = {0}, start_time[32] = {0}, icao24[16] = {0};
+    char callsign[32] = {0}, ac_cat[32] = {0}, wps_json[8192] = {0}, direction[16] = {0};
+    int aircraft_id = 0, route_id = 0, flight_alt = 0, flight_spd = 0;
+    if (db_plan_get_sim_detail(plan_id, plan_name, sizeof(plan_name),
+                               &aircraft_id, &route_id, start_time, sizeof(start_time),
+                               icao24, sizeof(icao24), callsign, sizeof(callsign),
+                               ac_cat, sizeof(ac_cat),
+                               &flight_alt, &flight_spd,
+                               wps_json, sizeof(wps_json),
+                               direction, sizeof(direction)) != 0) {
+        return -1;
+    }
+    ctx->route_id = route_id;
+    ctx->aircraft_id = aircraft_id;
+    ctx->flight_altitude = flight_alt;
+    ctx->flight_speed = flight_spd;
+    snprintf(ctx->direction, sizeof(ctx->direction), "%s", direction);
+    snprintf(ctx->plan_name, sizeof(ctx->plan_name), "%s", plan_name);
+    snprintf(ctx->callsign, sizeof(ctx->callsign), "%s", callsign);
+    snprintf(ctx->icao24, sizeof(ctx->icao24), "%s", icao24);
+    snprintf(ctx->aircraft_category, sizeof(ctx->aircraft_category), "%s", ac_cat);
+
+    /* 解析航点 */
+    ctx->n_wp = parse_waypoints(wps_json, ctx->wps, SIM_MAX_WAYPOINTS);
+    /* reverse 时反转航点(与 track_generator.c 一致) */
+    if (strcmp(direction, "reverse") == 0 && ctx->n_wp > 1) {
+        for (int i = 0, j = ctx->n_wp - 1; i < j; i++, j--) {
+            Waypoint tmp = ctx->wps[i];
+            ctx->wps[i] = ctx->wps[j];
+            ctx->wps[j] = tmp;
+        }
+    }
+    ctx->route_len = route_length(ctx->wps, ctx->n_wp);
+
+    /* 加载历史 ADSB 点(ASC)，>1 个点则 replay 模式 */
+    char *hist_json = db_adsb_list_asc(plan_id, SIM_MAX_HISTORY);
+    int hist_n = parse_history_json(hist_json, &ctx->history);
+    free(hist_json);
+    ctx->history_len = hist_n;
+    ctx->mode = (hist_n > 1) ? 1 : 0;
+
+    /* 计算 bar_start_sec / bar_duration_sec */
+    if (ctx->mode == 1) {
+        /* replay：bar 起点用历史首点的当天秒数，时长=末点-首点 */
+        ctx->bar_start_sec = sec_of_day(ctx->history[0].ts);
+        ctx->bar_duration_sec = ctx->history[hist_n - 1].ts - ctx->history[0].ts;
+    } else {
+        /* projection：bar 起点用 start_time 的当天秒数，时长=航线长/速度 */
+        const char *st_str = (start_time_override && start_time_override[0])
+                             ? start_time_override : start_time;
+        time_t st_epoch = parse_datetime(st_str);
+        ctx->bar_start_sec = (st_epoch >= 0) ? sec_of_day((double)st_epoch) : 0;
+        double spd = flight_spd > 0 ? (double)flight_spd : 200.0;
+        ctx->bar_duration_sec = spd > 0 ? ctx->route_len / spd : 0;
+    }
+    /* 规范化：start_time 在昨天/明天时 barStartSec 超出 [0, DAY_S]，回零确保可见 */
+    if (ctx->bar_start_sec < 0 || ctx->bar_start_sec >= SIM_DAY_S) {
+        ctx->bar_start_sec = 0;
+    }
+    if (ctx->bar_duration_sec < 0) ctx->bar_duration_sec = 0;
+    return 0;
+}
+
+/* 释放会话内所有 plans 的 history 并清空 active_alerts。
+ * 调用方持有 s->mtx。 */
+static void session_free_plans_locked(SimSession *s)
+{
+    for (int i = 0; i < s->n_plans; i++) {
+        if (s->plans[i].history) {
+            free(s->plans[i].history);
+            s->plans[i].history = NULL;
+        }
+    }
+    s->n_plans = 0;
+    memset(s->active_alerts, 0, sizeof(s->active_alerts));
+    s->n_conflicts = 0;
+}
+
+/* resolve 该会话所有计划的三类仿真告警(销毁/重置/重选时调用)。
+ * 锁内快照活跃告警并清空内存状态，锁外执行 DB resolve(避免与引擎线程竞争)。 */
+static void session_resolve_all_alerts(SimSession *s)
+{
+    /* 快照 (plan_id, type_idx) 对，锁内清空 active_alerts */
+    int snap_pid[SIM_MAX_PLANS_PER_SESS * SIM_AT_COUNT];
+    int snap_typ[SIM_MAX_PLANS_PER_SESS * SIM_AT_COUNT];
+    int snap_n = 0;
+    pthread_mutex_lock(&s->mtx);
+    for (int i = 0; i < s->n_plans && snap_n < (int)(sizeof(snap_pid)/sizeof(snap_pid[0])); i++) {
+        for (int t = 0; t < SIM_AT_COUNT; t++) {
+            if (s->active_alerts[i][t].active) {
+                snap_pid[snap_n] = s->plans[i].plan_id;
+                snap_typ[snap_n] = t;
+                snap_n++;
+                s->active_alerts[i][t].active = 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&s->mtx);
+    /* 锁外执行 DB resolve */
+    for (int k = 0; k < snap_n; k++) {
+        db_alert_resolve(snap_pid[k], SIM_ALERT_TYPE_NAME[snap_typ[k]]);
+    }
+}
+
+/* ---------- 告警检测(500ms 周期) ---------- */
+
+/* 告警动作(锁外执行) */
+typedef struct {
+    int         action;        /* 0=resolve, 1=create */
+    int         plan_id;
+    int         type_idx;
+    int         paired_plan_id;
+    char        airspace_name[128];
+    int         airspace_id;
+    SimPoint    pos;
+} AlertAction;
+
+/* 检测单会话告警：快照位置 → 间隔冲突 + 空域入侵 → 计算动作列表 → 应用内存状态 + 执行 DB。
+ * 调用方不持有 s->mtx(本函数内部加锁)。 */
+static void sim_check_session_alerts(SimSession *s)
+{
+    if (s->n_plans == 0) return;
+
+    /* 1. 锁内快照：当前位置 + 旧告警状态 + plan_id/plan_name(避免锁外访问 plans[]) */
+    SimPoint pos_snap[SIM_MAX_PLANS_PER_SESS];
+    int      has_pos[SIM_MAX_PLANS_PER_SESS] = {0};
+    int      plan_ids[SIM_MAX_PLANS_PER_SESS];
+    char     plan_names[SIM_MAX_PLANS_PER_SESS][64];
+    SimActiveAlert old_alerts[SIM_MAX_PLANS_PER_SESS][SIM_AT_COUNT];
+    int n_plans;
+    double vt;
+
+    pthread_mutex_lock(&s->mtx);
+    n_plans = s->n_plans;
+    vt = s->virtual_time;
+    for (int i = 0; i < n_plans; i++) {
+        has_pos[i] = sim_compute_position(&s->plans[i], vt, &pos_snap[i]);
+        plan_ids[i] = s->plans[i].plan_id;
+        snprintf(plan_names[i], sizeof(plan_names[i]), "%s", s->plans[i].plan_name);
+    }
+    memcpy(old_alerts, s->active_alerts, sizeof(SimActiveAlert) * n_plans * SIM_AT_COUNT);
+    pthread_mutex_unlock(&s->mtx);
+
+    /* 2. 锁外计算目标状态(target_alerts) */
+    SimActiveAlert target[SIM_MAX_PLANS_PER_SESS][SIM_AT_COUNT];
+    memset(target, 0, sizeof(target));
+
+    /* 2a. plan-vs-plan 间隔冲突：仅在 min(plan_a,plan_b) 侧写
+     *     两两检查，gc_distance<10km && |Δalt|<300m */
+    for (int a = 0; a < n_plans; a++) {
+        if (!has_pos[a]) continue;
+        for (int b = a + 1; b < n_plans; b++) {
+            if (!has_pos[b]) continue;
+            double dh = gc_distance(pos_snap[a].lat, pos_snap[a].lon,
+                                    pos_snap[b].lat, pos_snap[b].lon);
+            if (dh < SIM_CONFLICT_HORZ_M &&
+                fabs(pos_snap[a].alt - pos_snap[b].alt) < SIM_CONFLICT_VERT_M) {
+                /* 在 a 侧写(a<b) */
+                target[a][SIM_AT_SEP_H].active = 1;
+                target[a][SIM_AT_SEP_H].paired_plan_id = plan_ids[b];
+            }
+        }
+    }
+
+    /* 2b. 空域入侵：逐点调 db_airspace_check_violation(禁飞区优先) */
+    for (int i = 0; i < n_plans; i++) {
+        if (!has_pos[i]) continue;
+        int as_id = 0;
+        char as_name[128] = {0};
+        int viol = db_airspace_check_violation(pos_snap[i].lat, pos_snap[i].lon,
+                                               &as_id, as_name, sizeof(as_name));
+        if (viol == 1) {
+            target[i][SIM_AT_AIR_PROHIBITED].active = 1;
+            target[i][SIM_AT_AIR_PROHIBITED].airspace_id = as_id;
+            snprintf(target[i][SIM_AT_AIR_PROHIBITED].airspace_name,
+                     sizeof(target[i][SIM_AT_AIR_PROHIBITED].airspace_name), "%s", as_name);
+            /* 禁飞区优先：清除限飞区 */
+        } else if (viol == 2) {
+            target[i][SIM_AT_AIR_RESTRICTED].active = 1;
+            target[i][SIM_AT_AIR_RESTRICTED].airspace_id = as_id;
+            snprintf(target[i][SIM_AT_AIR_RESTRICTED].airspace_name,
+                     sizeof(target[i][SIM_AT_AIR_RESTRICTED].airspace_name), "%s", as_name);
+        }
+    }
+
+    /* 3. 比较 target vs old，生成动作列表 */
+    AlertAction actions[SIM_MAX_PLANS_PER_SESS * SIM_AT_COUNT * 2];
+    int n_actions = 0;
+    for (int i = 0; i < n_plans; i++) {
+        int pid = plan_ids[i];
+        for (int t = 0; t < SIM_AT_COUNT; t++) {
+            int was_active = old_alerts[i][t].active;
+            int now_active = target[i][t].active;
+            /* 状态变化判定：
+             *   was=0, now=1 → create
+             *   was=1, now=0 → resolve
+             *   was=1, now=1 但 paired_plan_id/airspace 变化 → resolve+create
+             *   was=0, now=0 → 跳过
+             *   was=1, now=1 且参数相同 → 跳过(去重) */
+            int changed = 0;
+            if (was_active && now_active) {
+                if (t == SIM_AT_SEP_H) {
+                    if (old_alerts[i][t].paired_plan_id != target[i][t].paired_plan_id)
+                        changed = 1;
+                } else {
+                    if (old_alerts[i][t].airspace_id != target[i][t].airspace_id)
+                        changed = 1;
+                }
+            }
+            if (!was_active && now_active) {
+                /* create */
+                actions[n_actions].action = 1;
+                actions[n_actions].plan_id = pid;
+                actions[n_actions].type_idx = t;
+                actions[n_actions].paired_plan_id = target[i][t].paired_plan_id;
+                actions[n_actions].airspace_id = target[i][t].airspace_id;
+                snprintf(actions[n_actions].airspace_name,
+                         sizeof(actions[n_actions].airspace_name),
+                         "%s", target[i][t].airspace_name);
+                actions[n_actions].pos = pos_snap[i];
+                n_actions++;
+            } else if (was_active && !now_active) {
+                /* resolve */
+                actions[n_actions].action = 0;
+                actions[n_actions].plan_id = pid;
+                actions[n_actions].type_idx = t;
+                n_actions++;
+            } else if (changed) {
+                /* resolve + create */
+                actions[n_actions].action = 0;
+                actions[n_actions].plan_id = pid;
+                actions[n_actions].type_idx = t;
+                n_actions++;
+                actions[n_actions].action = 1;
+                actions[n_actions].plan_id = pid;
+                actions[n_actions].type_idx = t;
+                actions[n_actions].paired_plan_id = target[i][t].paired_plan_id;
+                actions[n_actions].airspace_id = target[i][t].airspace_id;
+                snprintf(actions[n_actions].airspace_name,
+                         sizeof(actions[n_actions].airspace_name),
+                         "%s", target[i][t].airspace_name);
+                actions[n_actions].pos = pos_snap[i];
+                n_actions++;
+            }
+        }
+    }
+
+    /* 4. 锁内更新内存状态 */
+    pthread_mutex_lock(&s->mtx);
+    memcpy(s->active_alerts, target, sizeof(target));
+    pthread_mutex_unlock(&s->mtx);
+
+    /* 5. 锁外执行 DB 动作 */
+    for (int k = 0; k < n_actions; k++) {
+        AlertAction *a = &actions[k];
+        if (a->action == 0) {
+            db_alert_resolve(a->plan_id, SIM_ALERT_TYPE_NAME[a->type_idx]);
+        } else {
+            char msg[256] = {0};
+            const char *tname = SIM_ALERT_TYPE_NAME[a->type_idx];
+            const char *sev   = SIM_ALERT_SEVERITY[a->type_idx];
+            if (a->type_idx == SIM_AT_SEP_H) {
+                /* 用快照的 plan_names 查当前/对侧计划名(避免锁外访问 s->plans) */
+                char cur_name[64] = {0};
+                char peer_name[64] = {0};
+                for (int i = 0; i < n_plans; i++) {
+                    if (plan_ids[i] == a->plan_id) {
+                        snprintf(cur_name, sizeof(cur_name), "%s", plan_names[i]);
+                    }
+                    if (plan_ids[i] == a->paired_plan_id) {
+                        snprintf(peer_name, sizeof(peer_name), "%s", plan_names[i]);
+                    }
+                }
+                snprintf(msg, sizeof(msg),
+                         "仿真间隔告警: 计划[%s] 与 计划[%s] 水平间隔<10km 且高度差<300m",
+                         cur_name, peer_name);
+            } else {
+                const char *as_desc = (a->type_idx == SIM_AT_AIR_PROHIBITED)
+                                      ? "禁飞区" : "限飞区";
+                char cur_name[64] = {0};
+                for (int i = 0; i < n_plans; i++) {
+                    if (plan_ids[i] == a->plan_id) {
+                        snprintf(cur_name, sizeof(cur_name), "%s", plan_names[i]);
+                        break;
+                    }
+                }
+                snprintf(msg, sizeof(msg),
+                         "仿真%s入侵告警: 计划[%s] 进入%s[%s](ID:%d)",
+                         as_desc, cur_name, as_desc, a->airspace_name, a->airspace_id);
+            }
+            db_alert_create(a->plan_id, tname, sev, msg,
+                            a->pos.lat, a->pos.lon, a->pos.alt, NULL);
+        }
+    }
+}
+
+/* ---------- 冲突预扫描(scanPair 移植) ---------- */
+
+/* 扫描一对计划：时间重叠区间 30s 步长采样，合并相邻冲突段。
+ * 返回写入 conflicts 的段数，-1=缓冲区不足。 */
+static int sim_scan_pair(const SimPlanCtx *ca, const SimPlanCtx *cb,
+                         SimConflict *out, int out_cap)
+{
+    double aStart = ca->bar_start_sec;
+    double aEnd   = ca->bar_start_sec + ca->bar_duration_sec;
+    double bStart = cb->bar_start_sec;
+    double bEnd   = cb->bar_start_sec + cb->bar_duration_sec;
+    double overlapStart = aStart > bStart ? aStart : bStart;
+    double overlapEnd   = aEnd < bEnd ? aEnd : bEnd;
+    if (overlapEnd <= overlapStart) return 0;
+
+    int n = 0;
+    SimConflict *cur = NULL;
+    for (double t = overlapStart; t <= overlapEnd; t += SIM_PRESCAN_STEP_S) {
+        SimPoint pa, pb;
+        int hasA = sim_compute_position(ca, t, &pa);
+        int hasB = sim_compute_position(cb, t, &pb);
+        if (!hasA || !hasB) continue;
+        double dist = gc_distance(pa.lat, pa.lon, pb.lat, pb.lon);
+        double altDiff = fabs(pa.alt - pb.alt);
+        int conflict = (dist < SIM_CONFLICT_HORZ_M && altDiff < SIM_CONFLICT_VERT_M);
+
+        if (conflict) {
+            if (!cur || (t - cur->end_sec) > SIM_PRESCAN_STEP_S * 1.5) {
+                if (cur) n++;
+                if (n >= out_cap) return -1;
+                cur = &out[n];
+                cur->plan_a = ca->plan_id;
+                cur->plan_b = cb->plan_id;
+                snprintf(cur->name_a, sizeof(cur->name_a), "%s", ca->plan_name);
+                snprintf(cur->name_b, sizeof(cur->name_b), "%s", cb->plan_name);
+                snprintf(cur->color_a, sizeof(cur->color_a), "%s", ca->color_hex);
+                snprintf(cur->color_b, sizeof(cur->color_b), "%s", cb->color_hex);
+                cur->start_sec = t;
+                cur->end_sec = t + SIM_PRESCAN_STEP_S;
+                cur->min_dist = dist;
+                cur->min_alt_diff = altDiff;
+            } else {
+                cur->end_sec = t + SIM_PRESCAN_STEP_S;
+                if (dist < cur->min_dist) cur->min_dist = dist;
+                if (altDiff < cur->min_alt_diff) cur->min_alt_diff = altDiff;
+            }
+        } else {
+            if (cur) { n++; cur = NULL; }
+        }
+    }
+    if (cur) n++;
+    /* 计算 duration */
+    for (int i = 0; i < n; i++)
+        out[i].duration_sec = out[i].end_sec - out[i].start_sec;
+    return n;
+}
+
+/* ---------- 引擎线程 ---------- */
+
+static void *sim_engine_thread(void *arg)
+{
+    (void)arg;
+    int cycle = 0;
+    while (g_engine_running) {
+        double now = now_sec();
+
+        /* 100ms 周期：推进 playing 会话的 virtual_time */
+        for (int i = 0; i < SIM_MAX_SESSIONS; i++) {
+            if (!g_sessions[i].in_use) continue;
+            SimSession *s = &g_sessions[i];
+            pthread_mutex_lock(&s->mtx);
+            if (s->playing) {
+                double dt = now - s->last_real_ts;
+                if (dt > 0 && dt < 10.0) {  /* 防御：dt 过大跳过(调试器暂停等) */
+                    s->virtual_time += dt * (double)s->speed;
+                }
+                if (s->virtual_time >= SIM_DAY_S) {
+                    s->virtual_time = SIM_DAY_S;
+                    s->playing = 0;
+                }
+                s->last_real_ts = now;
+            }
+            pthread_mutex_unlock(&s->mtx);
+        }
+
+        /* 500ms 周期(每 5 个 cycle)：告警检测 */
+        if (cycle % 5 == 0) {
+            for (int i = 0; i < SIM_MAX_SESSIONS; i++) {
+                if (!g_sessions[i].in_use) continue;
+                sim_check_session_alerts(&g_sessions[i]);
+            }
+        }
+
+        /* 60s 周期(每 600 个 cycle)：GC 超时会话 */
+        if (cycle % 600 == 0) {
+            time_t threshold = time(NULL) - SIM_SESSION_TIMEOUT_S;
+            for (int i = 0; i < SIM_MAX_SESSIONS; i++) {
+                if (!g_sessions[i].in_use) continue;
+                SimSession *s = &g_sessions[i];
+                if (s->last_active < threshold) {
+                    /* 销毁会话 */
+                    session_resolve_all_alerts(s);
+                    pthread_mutex_lock(&s->mtx);
+                    session_free_plans_locked(s);
+                    s->playing = 0;
+                    s->virtual_time = 0;
+                    s->in_use = 0;
+                    pthread_mutex_unlock(&s->mtx);
+                    printf("[sim] GC 回收超时会话 user_id=%d\n", s->user_id);
+                }
+            }
+        }
+
+        cycle++;
+        usleep(100 * 1000);  /* 100ms */
+    }
+    return NULL;
+}
+
+/* ---------- 公开 API ---------- */
+
+int sim_engine_start(void)
+{
+    if (g_engine_running) return 0;
+    /* 重启兜底：清理可能残留的仿真活跃告警 */
+    int n = db_alert_resolve_all_sim_active();
+    if (n > 0) printf("[sim] 重启清理 %d 条残留仿真告警\n", n);
+
+    g_engine_running = 1;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
+    int r = pthread_create(&g_engine_tid, &attr, sim_engine_thread, NULL);
+    pthread_attr_destroy(&attr);
+    if (r != 0) { g_engine_running = 0; return -1; }
+    printf("[sim] 仿真引擎线程已启动 (间隔<%.0fm 垂直<%.0fm GC>%ds)\n",
+           SIM_CONFLICT_HORZ_M, SIM_CONFLICT_VERT_M, SIM_SESSION_TIMEOUT_S);
+    return 0;
+}
+
+void sim_engine_stop(void)
+{
+    g_engine_running = 0;
+    if (g_engine_tid) {
+        pthread_join(g_engine_tid, NULL);
+        g_engine_tid = 0;
+    }
+    /* 销毁所有会话：resolve 告警 + free history */
+    for (int i = 0; i < SIM_MAX_SESSIONS; i++) {
+        if (!g_sessions[i].in_use) continue;
+        SimSession *s = &g_sessions[i];
+        session_resolve_all_alerts(s);
+        pthread_mutex_lock(&s->mtx);
+        session_free_plans_locked(s);
+        s->in_use = 0;
+        pthread_mutex_unlock(&s->mtx);
+    }
+}
+
+int sim_session_select(int user_id, const SimSelectItem *items, int n_items)
+{
+    if (n_items < 0) n_items = 0;
+    if (n_items > SIM_MAX_PLANS_PER_SESS) return -2;
+
+    pthread_mutex_lock(&g_sessions_mtx);
+    int idx = session_find_or_create(user_id);
+    pthread_mutex_unlock(&g_sessions_mtx);
+    if (idx < 0) return -1;
+    SimSession *s = &g_sessions[idx];
+
+    /* 先 resolve 旧告警 + free 旧 history(锁外做 DB) */
+    session_resolve_all_alerts(s);
+
+    pthread_mutex_lock(&s->mtx);
+    session_free_plans_locked(s);
+    s->n_conflicts = 0;
+    s->playing = 0;
+    s->virtual_time = 0;
+    pthread_mutex_unlock(&s->mtx);
+
+    /* 锁外构建每个 plan 的 ctx(做 DB 查询) */
+    int ok = 0;
+    for (int i = 0; i < n_items; i++) {
+        SimPlanCtx ctx;
+        const char *st_override = (items[i].start_time[0]) ? items[i].start_time : NULL;
+        if (sim_build_plan_ctx(items[i].plan_id, st_override, i, &ctx) != 0) {
+            fprintf(stderr, "[sim] 构建 plan %d 上下文失败，跳过\n", items[i].plan_id);
+            continue;
+        }
+        pthread_mutex_lock(&s->mtx);
+        if (s->n_plans < SIM_MAX_PLANS_PER_SESS) {
+            s->plans[s->n_plans++] = ctx;
+            ok++;
+        } else {
+            /* 超限：释放已分配的 history */
+            if (ctx.history) free(ctx.history);
+        }
+        pthread_mutex_unlock(&s->mtx);
+    }
+
+    s->last_active = time(NULL);
+    printf("[sim] user=%d select %d/%d plans\n", user_id, ok, n_items);
+    return 0;
+}
+
+void sim_session_play(int user_id, int speed)
+{
+    pthread_mutex_lock(&g_sessions_mtx);
+    int idx = session_find(user_id);
+    pthread_mutex_unlock(&g_sessions_mtx);
+    if (idx < 0) return;
+    SimSession *s = &g_sessions[idx];
+    pthread_mutex_lock(&s->mtx);
+    s->playing = 1;
+    if (speed > 0) s->speed = speed;
+    /* 到达终点时按播放：从头开始 */
+    if (s->virtual_time >= SIM_DAY_S) s->virtual_time = 0;
+    s->last_real_ts = now_sec();
+    s->last_active = time(NULL);
+    pthread_mutex_unlock(&s->mtx);
+}
+
+void sim_session_pause(int user_id)
+{
+    pthread_mutex_lock(&g_sessions_mtx);
+    int idx = session_find(user_id);
+    pthread_mutex_unlock(&g_sessions_mtx);
+    if (idx < 0) return;
+    SimSession *s = &g_sessions[idx];
+    pthread_mutex_lock(&s->mtx);
+    s->playing = 0;
+    s->last_active = time(NULL);
+    pthread_mutex_unlock(&s->mtx);
+}
+
+void sim_session_reset(int user_id)
+{
+    pthread_mutex_lock(&g_sessions_mtx);
+    int idx = session_find(user_id);
+    pthread_mutex_unlock(&g_sessions_mtx);
+    if (idx < 0) return;
+    SimSession *s = &g_sessions[idx];
+    /* resolve 所有仿真告警 */
+    session_resolve_all_alerts(s);
+    pthread_mutex_lock(&s->mtx);
+    s->playing = 0;
+    s->virtual_time = 0;
+    memset(s->active_alerts, 0, sizeof(s->active_alerts));
+    s->last_active = time(NULL);
+    pthread_mutex_unlock(&s->mtx);
+}
+
+void sim_session_seek(int user_id, double vt)
+{
+    pthread_mutex_lock(&g_sessions_mtx);
+    int idx = session_find(user_id);
+    pthread_mutex_unlock(&g_sessions_mtx);
+    if (idx < 0) return;
+    SimSession *s = &g_sessions[idx];
+    pthread_mutex_lock(&s->mtx);
+    if (vt < 0) vt = 0;
+    if (vt > SIM_DAY_S) vt = SIM_DAY_S;
+    s->virtual_time = vt;
+    s->last_active = time(NULL);
+    pthread_mutex_unlock(&s->mtx);
+}
+
+void sim_session_set_speed(int user_id, int speed)
+{
+    pthread_mutex_lock(&g_sessions_mtx);
+    int idx = session_find(user_id);
+    pthread_mutex_unlock(&g_sessions_mtx);
+    if (idx < 0) return;
+    SimSession *s = &g_sessions[idx];
+    pthread_mutex_lock(&s->mtx);
+    s->speed = speed > 0 ? speed : 1;
+    s->last_real_ts = now_sec();
+    s->last_active = time(NULL);
+    pthread_mutex_unlock(&s->mtx);
+}
+
+void sim_session_clear(int user_id)
+{
+    pthread_mutex_lock(&g_sessions_mtx);
+    int idx = session_find(user_id);
+    pthread_mutex_unlock(&g_sessions_mtx);
+    if (idx < 0) return;
+    SimSession *s = &g_sessions[idx];
+    session_resolve_all_alerts(s);
+    pthread_mutex_lock(&s->mtx);
+    session_free_plans_locked(s);
+    s->playing = 0;
+    s->virtual_time = 0;
+    s->in_use = 0;
+    pthread_mutex_unlock(&s->mtx);
+    printf("[sim] user=%d 会话已销毁\n", user_id);
+}
+
+char *sim_session_prescan(int user_id)
+{
+    pthread_mutex_lock(&g_sessions_mtx);
+    int idx = session_find(user_id);
+    pthread_mutex_unlock(&g_sessions_mtx);
+    if (idx < 0) return strdup("[]");
+    SimSession *s = &g_sessions[idx];
+
+    /* 快照 plans(浅拷贝足够：wps 在栈上，history 指针只读) */
+    SimPlanCtx snap[SIM_MAX_PLANS_PER_SESS];
+    int n;
+    pthread_mutex_lock(&s->mtx);
+    n = s->n_plans;
+    memcpy(snap, s->plans, sizeof(SimPlanCtx) * n);
+    pthread_mutex_unlock(&s->mtx);
+
+    /* 锁外扫描两两组合 */
+    SimConflict results[SIM_MAX_CONFLICTS];
+    int n_res = 0;
+    for (int i = 0; i < n && n_res < SIM_MAX_CONFLICTS; i++) {
+        for (int j = i + 1; j < n; j++) {
+            SimConflict buf[32];
+            int m = sim_scan_pair(&snap[i], &snap[j], buf, 32);
+            if (m < 0) continue;
+            for (int k = 0; k < m && n_res < SIM_MAX_CONFLICTS; k++) {
+                results[n_res++] = buf[k];
+            }
+        }
+    }
+
+    /* 写回 session.conflicts(供 state 输出) */
+    pthread_mutex_lock(&s->mtx);
+    s->n_conflicts = n_res < SIM_MAX_CONFLICTS ? n_res : SIM_MAX_CONFLICTS;
+    memcpy(s->conflicts, results, sizeof(SimConflict) * s->n_conflicts);
+    pthread_mutex_unlock(&s->mtx);
+
+    /* 构建 JSON */
+    cJSON *arr = cJSON_CreateArray();
+    for (int i = 0; i < n_res; i++) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "planA", results[i].plan_a);
+        cJSON_AddNumberToObject(o, "planB", results[i].plan_b);
+        cJSON_AddStringToObject(o, "nameA", results[i].name_a);
+        cJSON_AddStringToObject(o, "nameB", results[i].name_b);
+        cJSON_AddStringToObject(o, "colorA", results[i].color_a);
+        cJSON_AddStringToObject(o, "colorB", results[i].color_b);
+        cJSON_AddNumberToObject(o, "startSec", results[i].start_sec);
+        cJSON_AddNumberToObject(o, "endSec", results[i].end_sec);
+        cJSON_AddNumberToObject(o, "minDist", results[i].min_dist);
+        cJSON_AddNumberToObject(o, "minAltDiff", results[i].min_alt_diff);
+        cJSON_AddNumberToObject(o, "durationSec", results[i].duration_sec);
+        cJSON_AddItemToArray(arr, o);
+    }
+    char *out = cJSON_PrintUnformatted(arr);
+    cJSON_Delete(arr);
+    s->last_active = time(NULL);
+    return out;
+}
+
+char *sim_session_state(int user_id)
+{
+    pthread_mutex_lock(&g_sessions_mtx);
+    int idx = session_find(user_id);
+    pthread_mutex_unlock(&g_sessions_mtx);
+    if (idx < 0) {
+        /* 无会话：返回空状态 */
+        cJSON *root = cJSON_CreateObject();
+        cJSON_AddNumberToObject(root, "virtual_time", 0);
+        cJSON_AddBoolToObject(root, "playing", 0);
+        cJSON_AddNumberToObject(root, "speed", 4);
+        cJSON_AddItemToObject(root, "display_tracks", cJSON_CreateArray());
+        cJSON_AddItemToObject(root, "plan_bars", cJSON_CreateArray());
+        cJSON_AddItemToObject(root, "conflicts", cJSON_CreateArray());
+        cJSON_AddItemToObject(root, "alert_plan_ids", cJSON_CreateArray());
+        char *out = cJSON_PrintUnformatted(root);
+        cJSON_Delete(root);
+        return out;
+    }
+    SimSession *s = &g_sessions[idx];
+
+    /* 锁内快照全部状态 */
+    SimPlanCtx plans_snap[SIM_MAX_PLANS_PER_SESS];
+    SimConflict conf_snap[SIM_MAX_CONFLICTS];
+    SimActiveAlert alerts_snap[SIM_MAX_PLANS_PER_SESS][SIM_AT_COUNT];
+    int n_plans, n_conf, playing, speed;
+    double vt;
+
+    pthread_mutex_lock(&s->mtx);
+    n_plans = s->n_plans;
+    n_conf  = s->n_conflicts;
+    playing = s->playing;
+    speed   = s->speed;
+    vt      = s->virtual_time;
+    memcpy(plans_snap, s->plans, sizeof(SimPlanCtx) * n_plans);
+    memcpy(conf_snap,  s->conflicts, sizeof(SimConflict) * n_conf);
+    memcpy(alerts_snap, s->active_alerts, sizeof(SimActiveAlert) * n_plans * SIM_AT_COUNT);
+    pthread_mutex_unlock(&s->mtx);
+
+    /* 锁外构建 JSON */
+    /* 1. display_tracks */
+    cJSON *tracks = cJSON_CreateArray();
+    for (int i = 0; i < n_plans; i++) {
+        SimPoint pos;
+        int has = sim_compute_position(&plans_snap[i], vt, &pos);
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "plan_id", plans_snap[i].plan_id);
+        cJSON_AddStringToObject(o, "callsign", plans_snap[i].callsign);
+        cJSON_AddStringToObject(o, "icao24", plans_snap[i].icao24);
+        cJSON_AddStringToObject(o, "aircraft_category", plans_snap[i].aircraft_category);
+        cJSON_AddNumberToObject(o, "route_id", plans_snap[i].route_id);
+        cJSON *pts = cJSON_CreateArray();
+        if (has) {
+            cJSON *p = cJSON_CreateObject();
+            cJSON_AddNumberToObject(p, "lat", pos.lat);
+            cJSON_AddNumberToObject(p, "lon", pos.lon);
+            cJSON_AddNumberToObject(p, "alt", pos.alt);
+            cJSON_AddNumberToObject(p, "vel", pos.vel);
+            cJSON_AddNumberToObject(p, "heading", pos.heading);
+            cJSON_AddNumberToObject(p, "ts", pos.ts);
+            cJSON_AddItemToArray(pts, p);
+        }
+        cJSON_AddItemToObject(o, "points", pts);
+        cJSON_AddItemToArray(tracks, o);
+    }
+
+    /* 2. plan_bars */
+    cJSON *bars = cJSON_CreateArray();
+    for (int i = 0; i < n_plans; i++) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "planId", plans_snap[i].plan_id);
+        cJSON_AddStringToObject(o, "name", plans_snap[i].plan_name);
+        cJSON_AddStringToObject(o, "color", plans_snap[i].color_hex);
+        cJSON_AddNumberToObject(o, "startSec", plans_snap[i].bar_start_sec);
+        cJSON_AddNumberToObject(o, "durationSec", plans_snap[i].bar_duration_sec);
+        cJSON_AddItemToArray(bars, o);
+    }
+
+    /* 3. conflicts */
+    cJSON *confs = cJSON_CreateArray();
+    for (int i = 0; i < n_conf; i++) {
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddNumberToObject(o, "planA", conf_snap[i].plan_a);
+        cJSON_AddNumberToObject(o, "planB", conf_snap[i].plan_b);
+        cJSON_AddStringToObject(o, "nameA", conf_snap[i].name_a);
+        cJSON_AddStringToObject(o, "nameB", conf_snap[i].name_b);
+        cJSON_AddStringToObject(o, "colorA", conf_snap[i].color_a);
+        cJSON_AddStringToObject(o, "colorB", conf_snap[i].color_b);
+        cJSON_AddNumberToObject(o, "startSec", conf_snap[i].start_sec);
+        cJSON_AddNumberToObject(o, "endSec", conf_snap[i].end_sec);
+        cJSON_AddNumberToObject(o, "minDist", conf_snap[i].min_dist);
+        cJSON_AddNumberToObject(o, "minAltDiff", conf_snap[i].min_alt_diff);
+        cJSON_AddNumberToObject(o, "durationSec", conf_snap[i].duration_sec);
+        cJSON_AddItemToArray(confs, o);
+    }
+
+    /* 4. alert_plan_ids：包含冲突对两侧 + 空域入侵的 plan_id */
+    cJSON *alert_ids = cJSON_CreateArray();
+    /* 当前时刻处于冲突段的两侧 plan_id */
+    for (int i = 0; i < n_conf; i++) {
+        if (vt >= conf_snap[i].start_sec && vt <= conf_snap[i].end_sec) {
+            cJSON_AddItemToArray(alert_ids, cJSON_CreateNumber(conf_snap[i].plan_a));
+            cJSON_AddItemToArray(alert_ids, cJSON_CreateNumber(conf_snap[i].plan_b));
+        }
+    }
+    /* 有活跃告警的 plan_id */
+    for (int i = 0; i < n_plans; i++) {
+        for (int t = 0; t < SIM_AT_COUNT; t++) {
+            if (alerts_snap[i][t].active) {
+                cJSON_AddItemToArray(alert_ids, cJSON_CreateNumber(plans_snap[i].plan_id));
+                break;
+            }
+        }
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddNumberToObject(root, "virtual_time", vt);
+    cJSON_AddBoolToObject(root, "playing", playing);
+    cJSON_AddNumberToObject(root, "speed", speed);
+    cJSON_AddItemToObject(root, "display_tracks", tracks);
+    cJSON_AddItemToObject(root, "plan_bars", bars);
+    cJSON_AddItemToObject(root, "conflicts", confs);
+    cJSON_AddItemToObject(root, "alert_plan_ids", alert_ids);
+
+    char *out = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+    s->last_active = time(NULL);
+    return out;
+}

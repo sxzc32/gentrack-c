@@ -131,6 +131,21 @@ int db_alert_create(int flight_plan_id, const char *type, const char *severity,
 int db_alert_resolve(int flight_plan_id, const char *type);
 /* 按 ID 将告警标记为已恢复(用于实时告警 flight_plan_id IS NULL 的场景) */
 int db_alert_resolve_by_id(int alert_id);
+/* 将所有仿真活跃告警(flight_plan_id IS NOT NULL AND status=active)标记恢复,服务重启兜底,返回影响行数 */
+int db_alert_resolve_all_sim_active(void);
+/* 同 db_adsb_list 但 ORDER BY timestamp ASC(仿真回放模式用,避免反转10w条) */
+char *db_adsb_list_asc(int flight_plan_id, int limit);
+/* 仿真专用: 一次性 JOIN 取出构建 SimPlanCtx 所需全部字段(含 aircraft_category/route_id/name/start_time) */
+int db_plan_get_sim_detail(int plan_id,
+                           char *out_name, size_t s_name,
+                           int *out_aircraft_id, int *out_route_id,
+                           char *out_start_time, size_t s_st,
+                           char *out_icao24, size_t s_ic,
+                           char *out_callsign, size_t s_cs,
+                           char *out_aircraft_category, size_t s_cat,
+                           int *out_flight_altitude, int *out_flight_speed,
+                           char *out_waypoints, size_t s_wps,
+                           char *out_direction, size_t s_dir);
 /* 查询当前活跃告警(status=active)，返回 JSON 数组，caller 释放 */
 char *db_alert_list_active(void);
 /* 实时预警列表(flight_plan_id IS NULL，与飞行计划无关)，caller 释放 */
