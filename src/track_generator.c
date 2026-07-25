@@ -239,13 +239,15 @@ done:
 int track_start(int flight_plan_id, char *err_msg, size_t err_msg_len)
 {
     char icao24[16] = {0}, callsign[32] = {0}, wps_json[8192] = {0};
+    char direction[16] = {0};
     int max_speed = 0, max_alt = 0;
     int flight_altitude = 0, flight_speed = 0;
     if (db_plan_get_detail(flight_plan_id, icao24, sizeof(icao24),
                            callsign, sizeof(callsign),
                            &max_speed, &max_alt,
                            &flight_altitude, &flight_speed,
-                           wps_json, sizeof(wps_json)) != 0) {
+                           wps_json, sizeof(wps_json),
+                           direction, sizeof(direction)) != 0) {
         if (err_msg) snprintf(err_msg, err_msg_len, "飞行计划不存在或缺少航线");
         return -1;
     }
@@ -281,6 +283,17 @@ int track_start(int flight_plan_id, char *err_msg, size_t err_msg_len)
         ctx->wps[0].lat = 45.75; ctx->wps[0].lon = 126.65; ctx->wps[0].alt = 3000;
         ctx->wps[1].lat = 46.00; ctx->wps[1].lon = 127.00; ctx->wps[1].alt = 3000;
         ctx->n_wp = 2;
+    }
+    /* 飞行方向：reverse 时反转航点数组，使航迹从航线末端飞向首端。
+     * 反转在禁飞区检查(基于原始 wps_json)之后进行——同一组航点无论顺序
+     * 都经过相同区域，故禁飞区检查与方向无关。后续逐段插值、航向计算、
+     * 航迹偏离告警均基于反转后的 ctx->wps，自动正确。 */
+    if (strcmp(direction, "reverse") == 0 && ctx->n_wp > 1) {
+        for (int i = 0, j = ctx->n_wp - 1; i < j; i++, j--) {
+            Waypoint tmp = ctx->wps[i];
+            ctx->wps[i] = ctx->wps[j];
+            ctx->wps[j] = tmp;
+        }
     }
 
     pthread_t tid;

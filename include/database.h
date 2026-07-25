@@ -75,10 +75,11 @@ int db_aircraft_update(int id, const char *callsign, const char *aircraft_type,
 int db_aircraft_delete(int id);
 
 /* ---------- 飞行计划 ---------- */
-/* status: created / running / stopped / terminated / finished */
+/* status: created / running / stopped / terminated / finished
+ * direction: "forward"(正向,航点1→N) / "reverse"(反向,航点N→1)，NULL/空按 forward */
 int db_plan_create(const char *name, int aircraft_id, int route_id,
                    const char *start_time, int flight_altitude, int flight_speed,
-                   int user_id, int *out_id);
+                   const char *direction, int user_id, int *out_id);
 int db_plan_update_status(int id, const char *status);
 /* 启动 fail-safe：把所有 status='running' 的计划重置为 'stopped'。
  * 后端重启后内存线程已丢失，DB 残留的 running 会变成"幽灵计划"(无线程但显示运行中)。
@@ -100,7 +101,8 @@ int db_plan_get_detail(int plan_id, char *out_icao24, size_t s1,
                        char *out_callsign, size_t s2,
                        int *out_max_speed, int *out_max_alt,
                        int *out_flight_altitude, int *out_flight_speed,
-                       char *out_waypoints, size_t s3);
+                       char *out_waypoints, size_t s3,
+                       char *out_direction, size_t s4);
 int db_plan_delete(int id);
 
 /* ---------- ADSB 报文 ---------- */

@@ -423,6 +423,7 @@ static struct MHD_Response *h_plan_create(ConnState *st, struct MHD_Connection *
     int flight_alt  = jint(root, "flight_altitude", 3000);
     int flight_spd  = jint(root, "flight_speed", 200);
     const char *st_ = jstr(root, "start_time");
+    const char *dir = jstr(root, "direction");   /* forward/reverse，缺省 forward */
     if (!name || !st_ || aircraft_id <= 0) {
         cJSON_Delete(root);
         return err_response(400, 400, "name/aircraft_id/start_time 不能为空", out_status);
@@ -432,7 +433,7 @@ static struct MHD_Response *h_plan_create(ConnState *st, struct MHD_Connection *
         return err_response(400, 400, "飞行高度和速度必须大于 0", out_status);
     }
     int id = 0;
-    int rc = db_plan_create(name, aircraft_id, route_id, st_, flight_alt, flight_spd, uid, &id);
+    int rc = db_plan_create(name, aircraft_id, route_id, st_, flight_alt, flight_spd, dir, uid, &id);
     cJSON_Delete(root);
     if (rc != 0) return err_response(500, 500, "创建失败", out_status);
     cJSON *data = cJSON_CreateObject();

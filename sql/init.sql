@@ -67,10 +67,14 @@ CREATE TABLE IF NOT EXISTS flight_plans (
     status VARCHAR(32) DEFAULT 'created',
     flight_altitude INTEGER DEFAULT 3000,   -- 飞行高度(米)，不超过飞行器最大高度
     flight_speed INTEGER DEFAULT 200,       -- 飞行速度(m/s)，不超过飞行器最大速度
+    direction VARCHAR(16) DEFAULT 'forward', -- 飞行方向：forward 正向(航点1→N)/reverse 反向(航点N→1)
     user_id INTEGER REFERENCES users(id),
     created_at TIMESTAMP DEFAULT now(),
     updated_at TIMESTAMP DEFAULT now()
 );
+
+-- 兼容旧库：direction 列缺失时补充(默认正向)
+ALTER TABLE flight_plans ADD COLUMN IF NOT EXISTS direction VARCHAR(16) DEFAULT 'forward';
 
 -- ADSB报文表(生成的/send 报文)
 CREATE TABLE IF NOT EXISTS adsb_messages (
