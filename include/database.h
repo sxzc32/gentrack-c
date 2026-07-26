@@ -120,6 +120,8 @@ int db_adsb_insert_recv(const char *icao24, const char *callsign,
 char *db_adsb_list(int flight_plan_id, int limit);
 /* 查询生成的(send)最近报文 */
 char *db_adsb_list_recent(int limit);
+/* 查询每个 flight_plan_id 的最新一条报文(用于显示已结束计划的最后位置) */
+char *db_adsb_list_latest(void);
 /* 查询接收的(recv)最近报文 */
 char *db_adsb_list_recv_recent(int limit);
 

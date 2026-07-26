@@ -18,8 +18,9 @@ LDFLAGS += -L/usr/lib/x86_64-linux-gnu/cjson
 LDFLAGS += -L$(PG_PREFIX)/lib
 LDFLAGS += -L$(MOSQ_PREFIX)/lib
 LDFLAGS += -L$(HIREDIS_DIR)/lib
+LDFLAGS += -L/usr/lib64
 
-LIBS = -lmicrohttpd -lpq -lhiredis -lmosquitto -lssl -lcrypto -lcjson -lm -lpthread
+LIBS = -lmicrohttpd -lpq -lhiredis -lmosquitto -lssl -lcrypto -lcjson -lwebsockets -lm -lpthread
 
 SRC_DIR = src
 OBJ_DIR = obj

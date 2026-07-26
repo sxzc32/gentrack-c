@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <math.h>
 #include <time.h>
 
 #define MAX_BODY (8 * 1024 * 1024)
@@ -552,6 +553,17 @@ static struct MHD_Response *h_adsb_recv_list(struct MHD_Connection *conn, int *o
     return ok_response(out_status, data);
 }
 
+/* 查询每个 flight_plan_id 的最新一条报文(用于显示已结束计划的最后位置) */
+static struct MHD_Response *h_adsb_latest(struct MHD_Connection *conn, int *out_status)
+{
+    (void)conn;
+    char *s = db_adsb_list_latest();
+    if (!s) s = strdup("[]");
+    cJSON *data = cJSON_Parse(s);
+    free(s);
+    return ok_response(out_status, data);
+}
+
 /* 手动发送一条 ADSB 报文（direction=send），并广播 */
 static struct MHD_Response *h_adsb_send(ConnState *st, int *out_status)
 {
@@ -583,8 +595,9 @@ static struct MHD_Response *h_adsb_send(ConnState *st, int *out_status)
     websocket_broadcast(hex);
     free(hex);
 
-    /* 低空预警：高度低于 150m 触发 */
-    if (m.alt < 150.0) {
+    /* 低空预警：高度低于 150m 且非爬升/下降阶段触发
+     * (动态高度剖面下起飞爬升/降落下降的低空是正常现象，|vrate|>0.5 时跳过) */
+    if (m.alt < 150.0 && fabs(m.vrate) < 0.5) {
         char alert_msg[256];
         snprintf(alert_msg, sizeof(alert_msg),
                  "低空告警: %s(%s) 高度 %.0fm", m.callsign, m.icao24, m.alt);
@@ -998,6 +1011,10 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
     /* ADSB 接收报文(recv) — 必须在 parse_id 之前匹配 */
     if (strcmp(url, "/api/adsb/recv") == 0 && strcasecmp(method, "GET") == 0)
         return h_adsb_recv_list(conn, out_status);
+
+    /* ADSB 每个计划最新报文(已结束计划的最后位置) — 必须在 parse_id 之前匹配 */
+    if (strcmp(url, "/api/adsb/latest") == 0 && strcasecmp(method, "GET") == 0)
+        return h_adsb_latest(conn, out_status);
 
     /* ADSB 报文(生成的/send) */
     if (parse_id(url, "/api/adsb", &id)) {

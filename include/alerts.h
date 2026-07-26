@@ -38,9 +38,12 @@ void alerts_update_position(int plan_id, const char *callsign, const char *icao2
 /* 注销某飞行计划位置（航迹停止/结束时调用） */
 void alerts_unregister(int plan_id);
 
-/* 单航迹告警检测（偏离/超速/过高），在航迹生成线程内逐点调用。
+/* 单航迹告警检测（偏离/超速/过高/低空），在航迹生成线程内逐点调用。
+ * vrate: 当前垂直速率(m/s，上升为正)，用于区分爬升/下降阶段——
+ *        起飞爬升和降落下降时的低空是正常现象，|vrate|>0.5 时跳过低空告警。
  * 返回当前是否有任意活跃告警(1=有,0=无)。 */
 int alert_check_track(int plan_id, double lat, double lon, double alt, double vel,
+                      double vrate,
                       int flight_altitude, int flight_speed,
                       const Waypoint *wps, int n_wp);
 
@@ -57,5 +60,9 @@ void alert_check_airspace_realtime(const char *icao24, const char *callsign,
 /* 启动/停止后台监控线程（跨航迹间隔检测 + 航迹中断检测） */
 int  alerts_monitor_start(void);
 void alerts_monitor_stop(void);
+
+/* 生成当前所有活跃告警的 JSON 快照(供 WS 新连接初始化推送)。
+ * 返回 malloc 的 JSON 字符串，调用方负责 free。 */
+char *alert_active_snapshot(void);
 
 #endif /* GENTRACK_ALERTS_H */

@@ -124,3 +124,47 @@ int project_along_route(const Waypoint *wps, int n, double distance, RouteProj *
     out->seg_index = n - 2;
     return 1;
 }
+
+/* === 飞行高度剖面(爬升→巡航→下降) ===
+ *
+ * 梯形剖面：爬升段(0→flight_alt) + 巡航段(flight_alt) + 下降段(flight_alt→0)。
+ * 爬升/下降率取 5 m/s(UAV/轻型机典型值)，据此推算爬升/下降所需距离。
+ * 短航线时爬升+下降距离超过总长，则各占一半、无巡航段。 */
+double compute_alt_profile(double traveled, double total_dist,
+                           double flight_alt, double speed_ms,
+                           double *vrate_out)
+{
+    if (vrate_out) *vrate_out = 0.0;
+
+    /* 退化场景：无距离/无高度/无速度 → 返回巡航高度(恒定) */
+    if (total_dist <= 0.0 || flight_alt <= 0.0 || speed_ms <= 0.0)
+        return flight_alt;
+
+    /* 爬升/下降率：5 m/s */
+    const double vrate = 5.0;
+    /* 爬升耗时(秒) → 爬升距离(米) = 耗时 * 速度 */
+    double climb_dist = (flight_alt / vrate) * speed_ms;
+    double descent_dist = climb_dist;  /* 对称 */
+
+    /* 短航线：爬升+下降距离超过总长 → 各占一半，无巡航 */
+    if (climb_dist + descent_dist > total_dist) {
+        climb_dist = descent_dist = total_dist / 2.0;
+    }
+
+    if (traveled < climb_dist) {
+        /* 爬升阶段：0 → flight_alt */
+        double p = climb_dist > 0.0 ? traveled / climb_dist : 1.0;
+        if (vrate_out) *vrate_out = vrate;
+        return flight_alt * p;
+    } else if (traveled > total_dist - descent_dist) {
+        /* 下降阶段：flight_alt → 0 */
+        double remaining = total_dist - traveled;
+        if (remaining < 0.0) remaining = 0.0;
+        double p = descent_dist > 0.0 ? remaining / descent_dist : 0.0;
+        if (vrate_out) *vrate_out = -vrate;
+        return flight_alt * p;
+    } else {
+        /* 巡航阶段 */
+        return flight_alt;
+    }
+}

@@ -82,9 +82,23 @@ static void *track_thread(void *arg)
                                m.alt, m.vel, m.ts, ctx->flight_altitude, ctx->flight_speed,
                                ctx->wps, ctx->n_wp);
         alert_check_track(plan_id, m.lat, m.lon, m.alt, m.vel,
-                          ctx->flight_altitude, ctx->flight_speed, ctx->wps, ctx->n_wp);
+                          m.vrate,
+                          ctx->flight_altitude, ctx->flight_speed,
+                          ctx->wps, ctx->n_wp);
         last_lat = m.lat; last_lon = m.lon; last_alt = m.alt;
     } else {
+        /* 预计算航线总长，用于高度剖面(爬升→巡航→下降) */
+        double total_dist = 0;
+        for (int i = 0; i < ctx->n_wp - 1; i++)
+            total_dist += gc_distance(ctx->wps[i].lat, ctx->wps[i].lon,
+                                       ctx->wps[i+1].lat, ctx->wps[i+1].lon);
+        double acc_dist = 0;  /* 累计已飞行距离(米) */
+        /* 基于绝对时间对齐的 1Hz 采样基准点：处理耗时(DB/MQTT/WS/告警)由 sleep
+         * 补偿扣除，保证每架飞机严格每秒一条航迹，不因处理耗时而漂移或漏发。
+         * 跨段连续(point_idx 不随段重置)，段衔接处也保持 1 秒间隔。 */
+        struct timespec t0;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        int point_idx = 0;  /* 全局采样点序号(跨段连续)，用于计算目标发送时刻 */
         /* 逐段插值 */
         for (int seg = 0; seg < ctx->n_wp - 1; seg++) {
             Waypoint *a = &ctx->wps[seg];
@@ -105,8 +119,12 @@ static void *track_thread(void *arg)
                 double f = (double)s / steps;
                 double lat, lon;
                 gc_interpolate(a->lat, a->lon, b->lat, b->lon, f, &lat, &lon);
-                /* 使用飞行计划指定高度，而非航点默认高度 */
-                double alt = flight_alt;
+                /* 高度剖面：根据已飞行距离计算当前飞行高度(爬升→巡航→下降)，
+                 * 使前端标牌/列表显示的"当前飞行高度"随航程动态变化 */
+                double traveled = acc_dist + dist * f;
+                double vrate;
+                double alt = compute_alt_profile(traveled, total_dist,
+                                                  flight_alt, speed_ms, &vrate);
 
                 AdsbMessage m = {0};
                 m.flight_plan_id = plan_id;
@@ -117,7 +135,7 @@ static void *track_thread(void *arg)
                 m.alt = alt;
                 m.vel = speed_ms;
                 m.heading = hdg;
-                m.vrate = 0;
+                m.vrate = vrate;
                 m.ts = (double)time(NULL);
 
                 /* CAT21 v2.6 二进制报文: 编码为 hex, 存入 DB 原始报文字段,
@@ -134,11 +152,28 @@ static void *track_thread(void *arg)
                                        m.alt, m.vel, m.ts, ctx->flight_altitude, ctx->flight_speed,
                                        ctx->wps, ctx->n_wp);
                 alert_check_track(plan_id, m.lat, m.lon, m.alt, m.vel,
-                                  ctx->flight_altitude, ctx->flight_speed, ctx->wps, ctx->n_wp);
+                                  m.vrate,
+                                  ctx->flight_altitude, ctx->flight_speed,
+                                  ctx->wps, ctx->n_wp);
                 last_lat = m.lat; last_lon = m.lon; last_alt = m.alt;
 
-                usleep((useconds_t)(interval_s * 1000000));
+                /* 绝对时间对齐：sleep 到第 point_idx 个采样点的目标时刻，
+                 * 扣除本点处理耗时，保证相邻点间隔严格 = interval_s(默认1秒)。
+                 * 跨段连续(point_idx 不随段重置)，段衔接处也保持 1 秒间隔。
+                 * 若处理耗时超过 interval_s(sleep_s<=0)，立即发下一个点不等待，
+                 * 避免落后累积；正常负载下处理耗时远小于 1 秒，不影响 1Hz 节拍。 */
+                point_idx++;
+                double target = point_idx * interval_s;
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                double elapsed = (double)(now.tv_sec - t0.tv_sec)
+                               + (double)(now.tv_nsec - t0.tv_nsec) / 1e9;
+                double sleep_s = target - elapsed;
+                if (sleep_s > 0) {
+                    usleep((useconds_t)(sleep_s * 1000000));
+                }
             }
+            acc_dist += dist;  /* 累计本段距离，供下段高度剖面计算 */
         }
     }
 

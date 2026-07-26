@@ -51,6 +51,11 @@ static const char *ALERT_TYPE_NAME[AT_TYPE_COUNT] = {
 typedef struct {
     int    active;
     double trigger_ts;   /* 触发时间(秒) */
+    char   severity[16]; /* 告警级别(critical/warning)，供 WS 快照使用 */
+    char   message[256]; /* 告警描述，供 WS 快照使用 */
+    double lat;          /* 触发位置，供 WS 快照使用 */
+    double lon;
+    double alt;
 } AlertState;
 
 static TrackPosition g_pos[MAX_PLANS];
@@ -105,6 +110,14 @@ static void alert_set(int plan_id, int type_idx, const char *severity,
     int was_active = g_alert[plan_id][type_idx].active;
     g_alert[plan_id][type_idx].active = 1;
     g_alert[plan_id][type_idx].trigger_ts = (double)time(NULL);
+    /* 保存告警详情，供 WS 新连接时生成活跃告警快照 */
+    snprintf(g_alert[plan_id][type_idx].severity, sizeof(g_alert[plan_id][type_idx].severity),
+             "%s", severity ? severity : "warning");
+    snprintf(g_alert[plan_id][type_idx].message, sizeof(g_alert[plan_id][type_idx].message),
+             "%s", msg ? msg : "");
+    g_alert[plan_id][type_idx].lat = lat;
+    g_alert[plan_id][type_idx].lon = lon;
+    g_alert[plan_id][type_idx].alt = alt;
     pthread_mutex_unlock(&g_mtx);
     if (was_active) return;  /* 已活跃，不重复入库 */
     db_alert_create(plan_id, ALERT_TYPE_NAME[type_idx], severity, msg, lat, lon, alt, NULL);
@@ -142,6 +155,42 @@ static void alert_clear_force(int plan_id, int type_idx)
     db_alert_resolve(plan_id, ALERT_TYPE_NAME[type_idx]);
     broadcast_alert("off", plan_id, ALERT_TYPE_NAME[type_idx], NULL, "", 0, 0, 0);
     printf("[alert] OFF(force) plan=%d type=%s\n", plan_id, ALERT_TYPE_NAME[type_idx]);
+}
+
+/* 生成当前所有活跃告警的 JSON 快照(供 WS 新连接初始化推送)。
+ * 格式：{"type":"alert_snapshot","data":[{flight_plan_id,alert_type,severity,message,lat,lon,alt},...]}
+ * 从内存状态(g_alert)生成，不查 DB，避免阻塞 lws 服务线程。
+ * 调用方负责 free 返回值。线程安全(加 g_mtx)。 */
+char *alert_active_snapshot(void)
+{
+    size_t cap = 8192;
+    char *out = malloc(cap);
+    if (!out) return NULL;
+    size_t off = 0;
+    off += snprintf(out + off, cap - off, "{\"type\":\"alert_snapshot\",\"data\":[");
+
+    pthread_mutex_lock(&g_mtx);
+    int first = 1;
+    for (int p = 0; p < MAX_PLANS; p++) {
+        for (int t = 0; t < AT_TYPE_COUNT; t++) {
+            if (!g_alert[p][t].active) continue;
+            AlertState *a = &g_alert[p][t];
+            char buf[512];
+            int m = snprintf(buf, sizeof(buf),
+                "%s{\"flight_plan_id\":%d,\"alert_type\":\"%s\",\"severity\":\"%s\","
+                "\"message\":\"%s\",\"lat\":%.6f,\"lon\":%.6f,\"alt\":%.2f}",
+                first ? "" : ",", p, ALERT_TYPE_NAME[t],
+                a->severity[0] ? a->severity : "warning",
+                a->message, a->lat, a->lon, a->alt);
+            while (off + (size_t)m + 8 > cap) { cap *= 2; out = realloc(out, cap); }
+            memcpy(out + off, buf, (size_t)m); off += (size_t)m;
+            first = 0;
+        }
+    }
+    pthread_mutex_unlock(&g_mtx);
+
+    off += snprintf(out + off, cap - off, "]}");
+    return out;
 }
 
 /* 查询某计划当前是否有任意活跃告警(供前端标牌闪烁判断) */
@@ -304,6 +353,7 @@ void alert_check_airspace_realtime(const char *icao24, const char *callsign,
 /* ---------- 单航迹检测 ---------- */
 
 int alert_check_track(int plan_id, double lat, double lon, double alt, double vel,
+                      double vrate,
                       int flight_altitude, int flight_speed,
                       const Waypoint *wps, int n_wp)
 {
@@ -337,8 +387,9 @@ int alert_check_track(int plan_id, double lat, double lon, double alt, double ve
         alert_clear(plan_id, AT_OVER_ALTITUDE);
     }
 
-    /* 低空预警保留(高度<150m) */
-    if (alt < 150.0) {
+    /* 低空告警(高度<150m)：爬升/下降阶段(|vrate|>0.5)的低空是起飞/降落正常现象，跳过；
+     * 仅巡航阶段触发，避免动态高度剖面导致每次起降都误报。 */
+    if (alt < 150.0 && fabs(vrate) < 0.5) {
         char msg[256];
         snprintf(msg, sizeof(msg), "低空告警: 高度 %.0fm", alt);
         alert_set(plan_id, AT_LOW_ALTITUDE, "warning", msg, lat, lon, alt);

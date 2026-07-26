@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <pthread.h>
 
 static struct mosquitto *g_mosq = NULL;
@@ -35,14 +36,9 @@ static void on_message(struct mosquitto *m, void *ud, const struct mosquitto_mes
                             am.vel, am.heading, am.vrate, am.ts, text);
         websocket_broadcast(text);
 
-        /* 简单预警：高度低于 150m 视为低空告警 */
-        if (am.alt < 150.0) {
-            char alert_msg[256];
-            snprintf(alert_msg, sizeof(alert_msg),
-                     "低空告警: %s(%s) 高度 %.0fm", am.callsign, am.icao24, am.alt);
-            db_alert_create(0, "low_altitude", "warning", alert_msg,
-                            am.lat, am.lon, am.alt, NULL);
-        }
+        /* 低空告警由 track_generator 的 alert_check_track 负责(带 vrate 爬升/下降判断)，
+         * CAT21 v2.6 编码不含 vrate，此处无法区分爬升/下降，故不再重复检查低空，
+         * 避免动态高度剖面下起飞/降落阶段产生 flight_plan_id=NULL 的误报。 */
         /* 实时空域入侵检测：禁飞区→critical, 限飞区→warning */
         alert_check_airspace_realtime(am.icao24, am.callsign, am.lat, am.lon, am.alt);
     }
@@ -55,9 +51,17 @@ static void on_connect(struct mosquitto *m, void *ud, int rc)
     (void)ud;
     if (rc == 0) {
         g_connected = 1;
-        printf("[mqtt] 已连接 %s:%d\n", g_cfg.host, g_cfg.port);
-        mosquitto_subscribe(m, NULL, g_cfg.topic, 0);
-        printf("[mqtt] 已订阅主题: %s\n", g_cfg.topic);
+        printf("[mqtt] 已连接 %s:%d (发布主题: %s)\n", g_cfg.host, g_cfg.port, g_cfg.topic);
+        /* 仅当配置了独立的订阅主题时才订阅，避免订阅自身发布主题导致回环
+         * (回环会使 on_message 重复处理自身航迹：重复DB插入+WS广播+空域查询，
+         *  6架飞机下DB负载翻倍至24次/秒，远程DB抖动时互斥锁雪崩→航迹7秒+卡顿)。
+         * 如需接收外部ADSB报文，在 etc/mqtt.cfg 设置 sub_topic 为外部主题。 */
+        if (g_cfg.sub_topic[0] != '\0') {
+            mosquitto_subscribe(m, NULL, g_cfg.sub_topic, 0);
+            printf("[mqtt] 已订阅外部主题: %s\n", g_cfg.sub_topic);
+        } else {
+            printf("[mqtt] 未配置 sub_topic，不订阅(避免自回环)\n");
+        }
     } else {
         fprintf(stderr, "[mqtt] 连接失败 rc=%d\n", rc);
     }

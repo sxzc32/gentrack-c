@@ -37,6 +37,7 @@ static void parse_kv_mqtt(const char *key, const char *val, MqttConfig *m)
     else if (strcmp(key, "user")    == 0) snprintf(m->user, sizeof(m->user), "%s", val);
     else if (strcmp(key, "pswd")    == 0) snprintf(m->pswd, sizeof(m->pswd), "%s", val);
     else if (strcmp(key, "topic")   == 0) snprintf(m->topic, sizeof(m->topic), "%s", val);
+    else if (strcmp(key, "sub_topic") == 0) snprintf(m->sub_topic, sizeof(m->sub_topic), "%s", val);
     else if (strcmp(key, "timeout") == 0) m->timeout = atoi(val);
 }
 
@@ -93,6 +94,7 @@ int config_load(AppConfig *cfg, const char *dir)
     cfg->redis.timeout = 10;
     cfg->http_port = 7778;
     cfg->ws_port = 7779;
+    cfg->sim_ws_port = 7780;
     cfg->track_interval_ms = 1000;
 
     char path[512];
@@ -114,10 +116,11 @@ void config_print(const AppConfig *cfg)
 {
     printf("[config] DB    %s@%s:%d/%s (timeout=%ds)\n",
            cfg->db.user, cfg->db.hostaddr, cfg->db.port, cfg->db.dbname, cfg->db.timeout);
-    printf("[config] MQTT  %s@%s:%d (topic=%s)\n",
-           cfg->mqtt.user, cfg->mqtt.host, cfg->mqtt.port, cfg->mqtt.topic);
+    printf("[config] MQTT  %s@%s:%d (topic=%s, sub_topic=%s)\n",
+           cfg->mqtt.user, cfg->mqtt.host, cfg->mqtt.port, cfg->mqtt.topic,
+           cfg->mqtt.sub_topic[0] ? cfg->mqtt.sub_topic : "(无)");
     printf("[config] Redis %s:%d db=%d\n",
            cfg->redis.host, cfg->redis.port, cfg->redis.db);
-    printf("[config] HTTP  port=%d, WebSocket port=%d, track_interval=%dms\n",
-           cfg->http_port, cfg->ws_port, cfg->track_interval_ms);
+    printf("[config] HTTP port=%d, WS port=%d, SIM-WS port=%d, track_interval=%dms\n",
+           cfg->http_port, cfg->ws_port, cfg->sim_ws_port, cfg->track_interval_ms);
 }

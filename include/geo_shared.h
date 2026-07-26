@@ -42,4 +42,26 @@ typedef struct {
 } RouteProj;
 int project_along_route(const Waypoint *wps, int n, double distance, RouteProj *out);
 
+/* === 飞行高度剖面(爬升→巡航→下降) ===
+ *
+ * 根据已飞行距离计算当前飞行高度，模拟起飞爬升、巡航、降落下降全过程，
+ * 使前端显示的"当前飞行高度"随航程动态变化(而非恒定的 flight_altitude)。
+ *
+ * 剖面模型(梯形)：
+ *   - 爬升段：从 0 线性升至 flight_alt，耗时 flight_alt/vrate，距离=耗时*speed
+ *   - 巡航段：保持 flight_alt
+ *   - 下降段：从 flight_alt 线性降至 0，距离与爬升段对称
+ *   - 短航线(爬升+下降距离>总长)：爬升/下降各占一半，无巡航
+ *
+ * 参数:
+ *   traveled    已飞行距离(米)
+ *   total_dist  航线总长(米)
+ *   flight_alt  巡航高度(米)
+ *   speed_ms    巡航速度(m/s)
+ *   vrate_out   输出当前垂直速率(m/s，上升为正)，可为 NULL
+ * 返回: 当前高度(米) */
+double compute_alt_profile(double traveled, double total_dist,
+                           double flight_alt, double speed_ms,
+                           double *vrate_out);
+
 #endif /* GENTRACK_GEO_SHARED_H */

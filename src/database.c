@@ -1212,6 +1212,56 @@ char *db_adsb_list_recent(int limit)
     return out;
 }
 
+/* 查询每个 flight_plan_id 的最新一条报文。
+ * 用于前端显示已结束(finished/terminated)计划的最后位置——
+ * 这些计划的报文可能被运行中计划的高频报文挤出 limit 窗口，
+ * 单独按 plan_id 取最新一条可保证其航迹始终可显示。
+ * 用 LATERAL JOIN: 对 flight_plans 表每个计划(63行)做一次索引查找+LIMIT 1，
+ * 避免 DISTINCT ON 全表扫描(32万行→4ms，提升约500倍)。 */
+char *db_adsb_list_latest(void)
+{
+    if (!g_conn) return NULL;
+    const char *sql =
+        "SELECT m.id,m.flight_plan_id,m.icao24,m.callsign,m.latitude,m.longitude,m.altitude,"
+        "m.velocity,m.heading,m.vertical_rate,m.timestamp,"
+        "encode(m.raw_message,'hex'),m.direction,to_char(m.created_at,'YYYY-MM-DD HH24:MI:SS') "
+        "FROM flight_plans p "
+        "CROSS JOIN LATERAL ("
+        "  SELECT id,flight_plan_id,icao24,callsign,latitude,longitude,altitude,velocity,"
+        "  heading,vertical_rate,timestamp,raw_message,direction,created_at "
+        "  FROM adsb_messages WHERE flight_plan_id = p.id "
+        "  ORDER BY timestamp DESC LIMIT 1"
+        ") m";
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    char *out = NULL;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK) {
+        int n = PQntuples(r);
+        size_t cap = 8192; out = malloc(cap); size_t off = 0;
+        off += snprintf(out+off, cap-off, "[");
+        for (int i = 0; i < n; i++) {
+            char *e_raw = esc(PQgetvalue(r,i,11));
+            const char *pid = PQgetisnull(r,i,1) ? "0" : PQgetvalue(r,i,1);
+            char buf[1024];
+            int m = snprintf(buf, sizeof(buf),
+                "%s{\"id\":%s,\"plan_id\":%s,\"icao24\":\"%s\",\"callsign\":\"%s\",\"lat\":%s,\"lon\":%s,"
+                "\"alt\":%s,\"vel\":%s,\"heading\":%s,\"vrate\":%s,\"ts\":%s,"
+                "\"raw_message\":\"%s\",\"direction\":\"%s\",\"created_at\":\"%s\"}",
+                i ? "," : "", PQgetvalue(r,i,0), pid, PQgetvalue(r,i,2), PQgetvalue(r,i,3),
+                PQgetvalue(r,i,4), PQgetvalue(r,i,5), PQgetvalue(r,i,6), PQgetvalue(r,i,7),
+                PQgetvalue(r,i,8), PQgetvalue(r,i,9), PQgetvalue(r,i,10),
+                e_raw, PQgetvalue(r,i,12), PQgetvalue(r,i,13));
+            free(e_raw);
+            while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
+            memcpy(out+off, buf, m); off += m;
+        }
+        off += snprintf(out+off, cap-off, "]");
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return out;
+}
+
 /* 查询接收的(recv)最近报文 */
 char *db_adsb_list_recv_recent(int limit)
 {

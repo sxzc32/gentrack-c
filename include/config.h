@@ -17,7 +17,8 @@ typedef struct {
     int  port;
     char user[64];
     char pswd[64];
-    char topic[128];
+    char topic[128];      /* 发布主题(本系统生成的航迹)，默认 gentrack/data */
+    char sub_topic[128];  /* 订阅主题(外部ADSB报文)，默认空=不订阅，避免自回环 */
     int  timeout;
 } MqttConfig;
 
@@ -34,7 +35,8 @@ typedef struct {
     MqttConfig  mqtt;
     RedisConfig redis;
     int  http_port;        /* HTTP REST API 端口，默认 7778 */
-    int  ws_port;          /* WebSocket 端口，默认 7779 */
+    int  ws_port;          /* WebSocket 端口(航迹/告警全局广播)，默认 7779 */
+    int  sim_ws_port;      /* 仿真状态 WS 端口(按 user_id 定向推送)，默认 7780 */
     int  track_interval_ms;/* 航迹生成采样间隔，默认 1000ms */
 } AppConfig;
 

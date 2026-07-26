@@ -16,6 +16,7 @@
 #include "sim_engine.h"
 #include "database.h"
 #include "geo_shared.h"
+#include "sim_websocket.h"    /* 仿真状态 WS 推送 */
 
 #include <cJSON.h>
 #include <stdio.h>
@@ -142,8 +143,13 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
     if (!project_along_route(ctx->wps, ctx->n_wp, p * ctx->route_len, &rp)) return 0;
     out->lat = rp.lat;
     out->lon = rp.lon;
-    out->alt = ctx->flight_altitude > 0 ? (double)ctx->flight_altitude : 3000.0;
-    out->vel = ctx->flight_speed > 0 ? (double)ctx->flight_speed : 200.0;
+    /* 高度剖面(爬升→巡航→下降)：根据航程进度计算当前飞行高度，
+     * 使仿真页飞机标牌的高度随飞行过程动态变化 */
+    double flight_alt = ctx->flight_altitude > 0 ? (double)ctx->flight_altitude : 3000.0;
+    double spd_ms     = ctx->flight_speed > 0 ? (double)ctx->flight_speed : 200.0;
+    out->alt = compute_alt_profile(p * ctx->route_len, ctx->route_len,
+                                    flight_alt, spd_ms, NULL);
+    out->vel = spd_ms;
     out->heading = rp.heading;
     out->ts = vtime;
     return 1;
@@ -592,6 +598,22 @@ static void *sim_engine_thread(void *arg)
             }
         }
 
+        /* 200ms 周期(每 2 个 cycle)：按 user_id 推送仿真状态 JSON
+         * sim_session_state 内部已对 s->mtx 短暂加锁快照后释放，锁外构建 JSON，
+         * 与 HTTP /api/sim/state 共用同一会话锁，无嵌套加锁，无死锁。 */
+        if (cycle % 2 == 0) {
+            for (int i = 0; i < SIM_MAX_SESSIONS; i++) {
+                if (!g_sessions[i].in_use) continue;
+                int uid = g_sessions[i].user_id;
+                char *json = sim_session_state(uid);    /* caller free */
+                if (json) {
+                    int jlen = (int)strlen(json);
+                    sim_ws_publish_state(uid, json, jlen);
+                    free(json);
+                }
+            }
+        }
+
         /* 60s 周期(每 600 个 cycle)：GC 超时会话 */
         if (cycle % 600 == 0) {
             time_t threshold = time(NULL) - SIM_SESSION_TIMEOUT_S;
@@ -600,6 +622,7 @@ static void *sim_engine_thread(void *arg)
                 SimSession *s = &g_sessions[i];
                 if (s->last_active < threshold) {
                     /* 销毁会话 */
+                    int uid = s->user_id;
                     session_resolve_all_alerts(s);
                     pthread_mutex_lock(&s->mtx);
                     session_free_plans_locked(s);
@@ -607,7 +630,8 @@ static void *sim_engine_thread(void *arg)
                     s->virtual_time = 0;
                     s->in_use = 0;
                     pthread_mutex_unlock(&s->mtx);
-                    printf("[sim] GC 回收超时会话 user_id=%d\n", s->user_id);
+                    sim_ws_clear_user(uid);   /* 清理该用户的 WS 缓冲，避免新连接拿到过期状态 */
+                    printf("[sim] GC 回收超时会话 user_id=%d\n", uid);
                 }
             }
         }
@@ -794,6 +818,7 @@ void sim_session_clear(int user_id)
     s->virtual_time = 0;
     s->in_use = 0;
     pthread_mutex_unlock(&s->mtx);
+    sim_ws_clear_user(user_id);   /* 清理该用户的 WS 缓冲 */
     printf("[sim] user=%d 会话已销毁\n", user_id);
 }
 

@@ -5,6 +5,7 @@
 #include "database.h"
 #include "mqtt_client.h"
 #include "websocket_server.h"
+#include "sim_websocket.h"
 #include "track_generator.h"
 #include "alerts.h"
 #include "plan_scheduler.h"
@@ -73,7 +74,12 @@ int main(void)
 
     /* WebSocket 推送通道（非致命） */
     if (websocket_start(g_config.ws_port) != 0) {
-        fprintf(stderr, "[main] WebSocket 启动失败（非致命）\n");
+        fprintf(stderr, "[main] WebSocket(7779) 启动失败（非致命）\n");
+    }
+
+    /* 仿真状态 WS 推送通道（按 user_id 定向，非致命） */
+    if (sim_ws_start(g_config.sim_ws_port) != 0) {
+        fprintf(stderr, "[main] 仿真 WS(%d) 启动失败（非致命）\n", g_config.sim_ws_port);
     }
 
     /* MQTT 收发（非致命） */
@@ -108,6 +114,7 @@ int main(void)
     printf("[main] 服务就绪：\n");
     printf("  - HTTP REST : http://0.0.0.0:%d\n", g_config.http_port);
     printf("  - WebSocket : ws://0.0.0.0:%d\n", g_config.ws_port);
+    printf("  - Sim WebSocket : ws://0.0.0.0:%d (按 user_id 推送)\n", g_config.sim_ws_port);
     printf("  - MQTT      : %s:%d (topic=%s)\n",
            g_config.mqtt.host, g_config.mqtt.port, g_config.mqtt.topic);
     printf("[main] API 列表:\n");
@@ -149,7 +156,7 @@ int main(void)
     printf("  POST   /api/sim/speed             调速 {speed}\n");
     printf("  POST   /api/sim/prescan           冲突预扫描(同步返回)\n");
     printf("  POST   /api/sim/clear             销毁会话\n");
-    printf("  GET    /api/sim/state             主轮询端点(200ms)\n");
+    printf("  GET    /api/sim/state             兼容保留(前端已改用 WS 推送)\n");
 
     while (g_running) {
         sleep(1);
@@ -157,12 +164,13 @@ int main(void)
 
     printf("[main] 收到退出信号，正在关闭...\n");
     http_server_stop();
-    sim_engine_stop();
+    sim_engine_stop();      /* 引擎线程先停，停止调用 sim_ws_publish_state */
     alerts_monitor_stop();
     plan_scheduler_stop();
     track_stop_all();
     mqtt_stop();
     websocket_stop();
+    sim_ws_stop();          /* 仿真 WS 最后停（在 sim_engine_stop 之后，避免引擎线程访问已销毁的 lws_context） */
     database_close();
     printf("[main] 已退出\n");
     return 0;
