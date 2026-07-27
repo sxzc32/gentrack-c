@@ -137,6 +137,9 @@ int db_alert_resolve_by_id(int alert_id);
 int db_alert_resolve_all_sim_active(void);
 /* 同 db_adsb_list 但 ORDER BY timestamp ASC(仿真回放模式用,避免反转10w条) */
 char *db_adsb_list_asc(int flight_plan_id, int limit);
+/* 仿真专用: 只查 lat/lon/alt/vel/heading/timestamp, 用窗口函数均匀采样到 limit 条,
+ * 避免加载全量 raw_message(每条~200B hex)阻塞全局 DB 互斥锁导致 HTTP 超时 */
+char *db_adsb_list_for_sim(int flight_plan_id, int limit);
 /* 仿真专用: 一次性 JOIN 取出构建 SimPlanCtx 所需全部字段(含 aircraft_category/route_id/name/start_time) */
 int db_plan_get_sim_detail(int plan_id,
                            char *out_name, size_t s_name,

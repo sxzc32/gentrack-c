@@ -243,8 +243,8 @@ static int sim_build_plan_ctx(int plan_id, const char *start_time_override,
     }
     ctx->route_len = route_length(ctx->wps, ctx->n_wp);
 
-    /* 加载历史 ADSB 点(ASC)，>1 个点则 replay 模式 */
-    char *hist_json = db_adsb_list_asc(plan_id, SIM_MAX_HISTORY);
+    /* 加载历史 ADSB 点(ASC 均匀采样)，>1 个点则 replay 模式 */
+    char *hist_json = db_adsb_list_for_sim(plan_id, SIM_MAX_HISTORY);
     int hist_n = parse_history_json(hist_json, &ctx->history);
     free(hist_json);
     ctx->history_len = hist_n;
@@ -896,6 +896,7 @@ char *sim_session_state(int user_id)
         cJSON_AddItemToObject(root, "plan_bars", cJSON_CreateArray());
         cJSON_AddItemToObject(root, "conflicts", cJSON_CreateArray());
         cJSON_AddItemToObject(root, "alert_plan_ids", cJSON_CreateArray());
+        cJSON_AddItemToObject(root, "alerts", cJSON_CreateArray());
         char *out = cJSON_PrintUnformatted(root);
         cJSON_Delete(root);
         return out;
@@ -996,6 +997,46 @@ char *sim_session_state(int user_id)
         }
     }
 
+    /* 5. alerts: 活跃仿真告警详情(供前端显示告警消息) */
+    cJSON *alerts_arr = cJSON_CreateArray();
+    for (int i = 0; i < n_plans; i++) {
+        for (int t = 0; t < SIM_AT_COUNT; t++) {
+            if (!alerts_snap[i][t].active) continue;
+            cJSON *a = cJSON_CreateObject();
+            cJSON_AddNumberToObject(a, "plan_id", plans_snap[i].plan_id);
+            cJSON_AddStringToObject(a, "plan_name", plans_snap[i].plan_name);
+            cJSON_AddStringToObject(a, "type", SIM_ALERT_TYPE_NAME[t]);
+            cJSON_AddStringToObject(a, "severity", SIM_ALERT_SEVERITY[t]);
+            /* 构建告警消息文本 */
+            char msg[256] = {0};
+            if (t == SIM_AT_SEP_H) {
+                char peer_name[64] = {0};
+                for (int j = 0; j < n_plans; j++) {
+                    if (plans_snap[j].plan_id == alerts_snap[i][t].paired_plan_id) {
+                        snprintf(peer_name, sizeof(peer_name), "%s", plans_snap[j].plan_name);
+                        break;
+                    }
+                }
+                snprintf(msg, sizeof(msg),
+                         "仿真间隔告警: 计划[%s] 与 计划[%s] 水平间隔<10km 且高度差<300m",
+                         plans_snap[i].plan_name, peer_name);
+            } else {
+                const char *as_desc = (t == SIM_AT_AIR_PROHIBITED) ? "禁飞区" : "限飞区";
+                snprintf(msg, sizeof(msg),
+                         "仿真%s入侵告警: 计划[%s] 进入%s[%s]",
+                         as_desc, plans_snap[i].plan_name, as_desc,
+                         alerts_snap[i][t].airspace_name);
+            }
+            cJSON_AddStringToObject(a, "message", msg);
+            if (t == SIM_AT_SEP_H) {
+                cJSON_AddNumberToObject(a, "paired_plan_id", alerts_snap[i][t].paired_plan_id);
+            } else {
+                cJSON_AddNumberToObject(a, "airspace_id", alerts_snap[i][t].airspace_id);
+            }
+            cJSON_AddItemToArray(alerts_arr, a);
+        }
+    }
+
     cJSON *root = cJSON_CreateObject();
     cJSON_AddNumberToObject(root, "virtual_time", vt);
     cJSON_AddBoolToObject(root, "playing", playing);
@@ -1004,6 +1045,7 @@ char *sim_session_state(int user_id)
     cJSON_AddItemToObject(root, "plan_bars", bars);
     cJSON_AddItemToObject(root, "conflicts", confs);
     cJSON_AddItemToObject(root, "alert_plan_ids", alert_ids);
+    cJSON_AddItemToObject(root, "alerts", alerts_arr);
 
     char *out = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);

@@ -1420,6 +1420,49 @@ char *db_adsb_list_asc(int flight_plan_id, int limit)
     return out;
 }
 
+/* 仿真专用: 只查 SimPoint 所需的 6 列(lat/lon/alt/vel/heading/timestamp),
+ * 用窗口函数 ROW_NUMBER()+COUNT() OVER() 均匀采样到 limit 条,
+ * 跳过 raw_message(每条~200B hex)、icao24、callsign 等大字段,
+ * 减少网络传输和 JSON 构建耗时,避免长时间持有全局 DB 互斥锁。 */
+char *db_adsb_list_for_sim(int flight_plan_id, int limit)
+{
+    if (!g_conn || limit <= 0) return NULL;
+    char sql[512];
+    /* cnt <= limit 时全取(无需采样); 否则按 rn % (cnt/limit) 均匀采样, 首尾各保 1 点 */
+    snprintf(sql, sizeof(sql),
+        "SELECT latitude,longitude,altitude,velocity,heading,timestamp "
+        "FROM ("
+        "  SELECT *, ROW_NUMBER() OVER (ORDER BY timestamp) AS rn, COUNT(*) OVER () AS cnt"
+        "  FROM adsb_messages WHERE flight_plan_id=%d"
+        ") t "
+        "WHERE cnt <= %d OR rn=1 OR rn=cnt OR rn %% GREATEST(cnt/%d,1)=0 "
+        "ORDER BY timestamp LIMIT %d",
+        flight_plan_id, limit, limit, limit + 1);
+
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    char *out = NULL;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK) {
+        int n = PQntuples(r);
+        size_t cap = 4096; out = malloc(cap); size_t off = 0;
+        off += snprintf(out+off, cap-off, "[");
+        for (int i = 0; i < n; i++) {
+            char buf[512];
+            int m = snprintf(buf, sizeof(buf),
+                "%s{\"lat\":%s,\"lon\":%s,\"alt\":%s,\"vel\":%s,\"heading\":%s,\"ts\":%s}",
+                i ? "," : "",
+                PQgetvalue(r,i,0), PQgetvalue(r,i,1), PQgetvalue(r,i,2),
+                PQgetvalue(r,i,3), PQgetvalue(r,i,4), PQgetvalue(r,i,5));
+            while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
+            memcpy(out+off, buf, m); off += m;
+        }
+        off += snprintf(out+off, cap-off, "]");
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return out;
+}
+
 /* 仿真专用: 一次性 JOIN 取出构建 SimPlanCtx 所需全部字段 */
 int db_plan_get_sim_detail(int plan_id,
                            char *out_name, size_t s_name,

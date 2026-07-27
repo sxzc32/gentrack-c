@@ -24,7 +24,7 @@
 #define SIM_MAX_PLANS_PER_SESS  64
 #define SIM_MAX_WAYPOINTS      256
 #define SIM_MAX_CONFLICTS      256
-#define SIM_MAX_HISTORY     100000     /* db_adsb_list_asc limit 上限 */
+#define SIM_MAX_HISTORY      2000      /* 仿真回放历史点上限, 配合 db_adsb_list_for_sim 均匀采样 */
 #define SIM_DAY_S            86400
 #define SIM_CONFLICT_HORZ_M  10000.0   /* 与 alerts.h ALERT_SEP_HORIZONTAL_M 一致 */
 #define SIM_CONFLICT_VERT_M    300.0   /* 与 alerts.h ALERT_SEP_VERTICAL_M 一致 */
