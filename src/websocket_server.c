@@ -73,9 +73,13 @@ static int ws_callback(struct lws *wsi, enum lws_callback_reasons reason,
 
     switch (reason) {
     case LWS_CALLBACK_ESTABLISHED:
-        /* 新客户端连入：last_sent_seq=0，会在首次 WRITEABLE 时收到队列中所有消息 */
+        /* 新客户端连入：跳过积压消息，只接收连接后的新航迹。
+         * 前端通过 /api/adsb/latest 获取初始位置，不依赖 WS 历史数据，
+         * 避免长时间运行后新连接排空数百条积压消息导致页面卡顿。 */
         if (sess) {
-            sess->last_sent_seq = 0;
+            pthread_mutex_lock(&g_q_mtx);
+            sess->last_sent_seq = g_next_seq > 0 ? g_next_seq - 1 : 0;
+            pthread_mutex_unlock(&g_q_mtx);
             /* 生成活跃告警快照，供新客户端初始化告警列表(纯 WS，无需 GET 轮询) */
             sess->snapshot_sent = 0;
             sess->snapshot = NULL;
