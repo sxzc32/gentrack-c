@@ -66,6 +66,20 @@ typedef struct {
     double bar_duration_sec;     /* 飞行时长(秒) */
     int    color_idx;
     char   color_hex[8];         /* "#67c23a" */
+    /* 性能参数(来自飞行器表，投影模式高度剖面用) */
+    double climb_rate;           /* m/s, <=0 回退默认 5 */
+    double descent_rate;         /* m/s, <=0 回退默认 5 */
+    double vert_climb_rate;      /* m/s, VTOL 垂直爬升率 */
+    int    vtol_capable;         /* 0/1, VTOL 垂直起降 */
+    /* 悬停(计划级触发) */
+    int    hover_point_idx;      /* 悬停航点序号(0-based, -1=不悬停) */
+    int    hover_duration;       /* 悬停时长(秒) */
+    /* 预计算时段(投影模式用，避免每 tick 重复计算) */
+    double vtol_takeoff_sec;     /* VTOL 起飞时长, 非 VTOL=0 */
+    double vtol_landing_sec;     /* VTOL 降落时长, 非 VTOL=0 */
+    double cruise_sec;           /* 巡航时长 = route_len / speed */
+    double hover_sec;            /* 悬停时长(秒), 无悬停=0 */
+    double hover_dist;           /* 起点到悬停航点累计距离(米) */
 } SimPlanCtx;
 
 /* 冲突段(scanPair 的 C 版本) */

@@ -10,6 +10,7 @@
 
 #include <cJSON.h>
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 double geo_deg2rad(double d) { return d * M_PI / 180.0; }
@@ -128,23 +129,30 @@ int project_along_route(const Waypoint *wps, int n, double distance, RouteProj *
 /* === 飞行高度剖面(爬升→巡航→下降) ===
  *
  * 梯形剖面：爬升段(0→flight_alt) + 巡航段(flight_alt) + 下降段(flight_alt→0)。
- * 爬升/下降率取 5 m/s(UAV/轻型机典型值)，据此推算爬升/下降所需距离。
- * 短航线时爬升+下降距离超过总长，则各占一半、无巡航段。 */
+ * 爬升/下降率从 params 取(<=0 回退默认 5 m/s)，据此推算爬升/下降所需距离。
+ * 短航线时爬升+下降距离超过总长，则各占一半、无巡航段。
+ * VTOL(params->vtol_capable 非0)：直接返回 flight_alt，垂直段由调用方处理。 */
 double compute_alt_profile(double traveled, double total_dist,
                            double flight_alt, double speed_ms,
-                           double *vrate_out)
+                           double *vrate_out, const AltProfileParams *params)
 {
     if (vrate_out) *vrate_out = 0.0;
+
+    /* VTOL：巡航恒高，垂直起飞/降落由调用方显式处理 */
+    if (params && params->vtol_capable)
+        return flight_alt;
 
     /* 退化场景：无距离/无高度/无速度 → 返回巡航高度(恒定) */
     if (total_dist <= 0.0 || flight_alt <= 0.0 || speed_ms <= 0.0)
         return flight_alt;
 
-    /* 爬升/下降率：5 m/s */
-    const double vrate = 5.0;
+    /* 爬升/下降率：从 params 取，<=0 回退默认 5 m/s */
+    double climb_vrate   = (params && params->climb_rate   > 0) ? params->climb_rate   : 5.0;
+    double descent_vrate = (params && params->descent_rate > 0) ? params->descent_rate : 5.0;
+
     /* 爬升耗时(秒) → 爬升距离(米) = 耗时 * 速度 */
-    double climb_dist = (flight_alt / vrate) * speed_ms;
-    double descent_dist = climb_dist;  /* 对称 */
+    double climb_dist   = (flight_alt / climb_vrate)   * speed_ms;
+    double descent_dist = (flight_alt / descent_vrate) * speed_ms;
 
     /* 短航线：爬升+下降距离超过总长 → 各占一半，无巡航 */
     if (climb_dist + descent_dist > total_dist) {
@@ -154,17 +162,72 @@ double compute_alt_profile(double traveled, double total_dist,
     if (traveled < climb_dist) {
         /* 爬升阶段：0 → flight_alt */
         double p = climb_dist > 0.0 ? traveled / climb_dist : 1.0;
-        if (vrate_out) *vrate_out = vrate;
+        if (vrate_out) *vrate_out = climb_vrate;
         return flight_alt * p;
     } else if (traveled > total_dist - descent_dist) {
         /* 下降阶段：flight_alt → 0 */
         double remaining = total_dist - traveled;
         if (remaining < 0.0) remaining = 0.0;
         double p = descent_dist > 0.0 ? remaining / descent_dist : 0.0;
-        if (vrate_out) *vrate_out = -vrate;
+        if (vrate_out) *vrate_out = -descent_vrate;
         return flight_alt * p;
     } else {
         /* 巡航阶段 */
         return flight_alt;
     }
+}
+
+/* === 性能包线校验 ===
+ *
+ * 校验 flight_alt/flight_speed 是否在速度-高度包线 [{alt,v_min,v_max},...] 内。
+ * 找到 alt 最接近 flight_alt 的条目，检查 v_min<=speed<=v_max。
+ * envelope_json 为空/NULL/无效时返回 1(跳过校验)。
+ * 返回: 1=通过(或跳过), 0=超出包线(out_msg 填充原因) */
+int validate_perf_envelope(const char *envelope_json,
+                           double flight_alt, double flight_speed,
+                           char *out_msg, size_t msg_len)
+{
+    if (out_msg && msg_len > 0) out_msg[0] = '\0';
+    if (!envelope_json || !envelope_json[0]) return 1;  /* 无包线，跳过 */
+
+    cJSON *arr = cJSON_Parse(envelope_json);
+    if (!arr || !cJSON_IsArray(arr)) {
+        if (arr) cJSON_Delete(arr);
+        return 1;  /* 无效 JSON，跳过 */
+    }
+    int n = cJSON_GetArraySize(arr);
+    if (n == 0) { cJSON_Delete(arr); return 1; }
+
+    /* 找 alt 最接近 flight_alt 的条目 */
+    int best_idx = 0;
+    double best_diff = -1.0;
+    for (int i = 0; i < n; i++) {
+        cJSON *it = cJSON_GetArrayItem(arr, i);
+        cJSON *jalt = cJSON_GetObjectItem(it, "alt");
+        if (!jalt) continue;
+        double diff = fabs(jalt->valuedouble - flight_alt);
+        if (best_diff < 0 || diff < best_diff) {
+            best_diff = diff;
+            best_idx = i;
+        }
+    }
+
+    cJSON *best = cJSON_GetArrayItem(arr, best_idx);
+    cJSON *jalt  = cJSON_GetObjectItem(best, "alt");
+    cJSON *jvmin = cJSON_GetObjectItem(best, "v_min");
+    cJSON *jvmax = cJSON_GetObjectItem(best, "v_max");
+    int ok = 1;
+    if (jalt && jvmin && jvmax) {
+        double alt = jalt->valuedouble;
+        double vmin = jvmin->valuedouble;
+        double vmax = jvmax->valuedouble;
+        if (flight_speed < vmin || flight_speed > vmax) {
+            if (out_msg) snprintf(out_msg, msg_len,
+                "超出性能包线：高度%.0fm处速度范围为%.0f~%.0f m/s，当前%.0f m/s",
+                alt, vmin, vmax, flight_speed);
+            ok = 0;
+        }
+    }
+    cJSON_Delete(arr);
+    return ok;
 }

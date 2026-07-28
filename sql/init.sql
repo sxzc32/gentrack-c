@@ -51,10 +51,31 @@ CREATE TABLE IF NOT EXISTS aircrafts (
     registration VARCHAR(32),
     max_altitude INTEGER DEFAULT 12000,
     max_speed INTEGER DEFAULT 900,
+    -- 性能包线数据
+    climb_rate DOUBLE PRECISION DEFAULT 5.0,         -- 爬升率 m/s(替代硬编码)
+    descent_rate DOUBLE PRECISION DEFAULT 5.0,       -- 下降率 m/s
+    turn_rate DOUBLE PRECISION DEFAULT 3.0,          -- 转弯率 °/s(仅存储，暂不用于航迹生成)
+    vtol_capable BOOLEAN DEFAULT FALSE,              -- 垂直起降能力(旋翼典型为 TRUE)
+    vert_climb_rate DOUBLE PRECISION DEFAULT 5.0,    -- VTOL 垂直爬升/下降率 m/s
+    perf_envelope JSON,                              -- 速度-高度包线 [{alt,v_min,v_max},...]
+    -- 任务性能参数
+    endurance_sec INTEGER DEFAULT 0,                 -- 续航时间(秒)
+    max_range_km INTEGER DEFAULT 0,                  -- 最大航程(公里)
+    payload_kg DOUBLE PRECISION DEFAULT 0.0,         -- 任务载荷(千克)
     user_id INTEGER REFERENCES users(id),
     created_at TIMESTAMP DEFAULT now(),
     updated_at TIMESTAMP DEFAULT now()
 );
+-- 兼容旧库：逐列 ADD COLUMN IF NOT EXISTS
+ALTER TABLE aircrafts ADD COLUMN IF NOT EXISTS climb_rate DOUBLE PRECISION DEFAULT 5.0;
+ALTER TABLE aircrafts ADD COLUMN IF NOT EXISTS descent_rate DOUBLE PRECISION DEFAULT 5.0;
+ALTER TABLE aircrafts ADD COLUMN IF NOT EXISTS turn_rate DOUBLE PRECISION DEFAULT 3.0;
+ALTER TABLE aircrafts ADD COLUMN IF NOT EXISTS vtol_capable BOOLEAN DEFAULT FALSE;
+ALTER TABLE aircrafts ADD COLUMN IF NOT EXISTS vert_climb_rate DOUBLE PRECISION DEFAULT 5.0;
+ALTER TABLE aircrafts ADD COLUMN IF NOT EXISTS perf_envelope JSON;
+ALTER TABLE aircrafts ADD COLUMN IF NOT EXISTS endurance_sec INTEGER DEFAULT 0;
+ALTER TABLE aircrafts ADD COLUMN IF NOT EXISTS max_range_km INTEGER DEFAULT 0;
+ALTER TABLE aircrafts ADD COLUMN IF NOT EXISTS payload_kg DOUBLE PRECISION DEFAULT 0.0;
 
 -- 飞行计划表
 CREATE TABLE IF NOT EXISTS flight_plans (
@@ -68,6 +89,9 @@ CREATE TABLE IF NOT EXISTS flight_plans (
     flight_altitude INTEGER DEFAULT 3000,   -- 飞行高度(米)，不超过飞行器最大高度
     flight_speed INTEGER DEFAULT 200,       -- 飞行速度(m/s)，不超过飞行器最大速度
     direction VARCHAR(16) DEFAULT 'forward', -- 飞行方向：forward 正向(航点1→N)/reverse 反向(航点N→1)
+    -- 旋翼悬停(计划级触发，仅 rotary_wing 生效)
+    hover_point_idx INTEGER,           -- 悬停航点序号(0-based，NULL=不悬停)
+    hover_duration INTEGER DEFAULT 0,  -- 悬停时长(秒)
     user_id INTEGER REFERENCES users(id),
     created_at TIMESTAMP DEFAULT now(),
     updated_at TIMESTAMP DEFAULT now()
@@ -75,6 +99,9 @@ CREATE TABLE IF NOT EXISTS flight_plans (
 
 -- 兼容旧库：direction 列缺失时补充(默认正向)
 ALTER TABLE flight_plans ADD COLUMN IF NOT EXISTS direction VARCHAR(16) DEFAULT 'forward';
+-- 兼容旧库：悬停字段
+ALTER TABLE flight_plans ADD COLUMN IF NOT EXISTS hover_point_idx INTEGER;
+ALTER TABLE flight_plans ADD COLUMN IF NOT EXISTS hover_duration INTEGER DEFAULT 0;
 
 -- ADSB报文表(生成的/send 报文)
 CREATE TABLE IF NOT EXISTS adsb_messages (

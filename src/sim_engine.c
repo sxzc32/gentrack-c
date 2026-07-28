@@ -100,16 +100,19 @@ static int session_find(int user_id)
 
 /* ---------- 位置计算(移植自 Simulation.vue:473-506) ---------- */
 
-/* 给定上下文与虚拟时刻(当天秒)，返回 1=有位置(out 填充)，0=超出范围 */
+/* 给定上下文与虚拟时刻(当天秒)，返回 1=有位置(out 填充)，0=超出范围。
+ * 投影模式支持 VTOL 四阶段(起飞→巡航→悬停→降落)和固定翼梯形高度剖面。 */
 static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *out)
 {
     if (!ctx || !out) return 0;
     if (ctx->bar_duration_sec <= 0) return 0;
-    double p = (vtime - ctx->bar_start_sec) / ctx->bar_duration_sec;
-    if (p < 0 || p > 1) return 0;
+    double dt = vtime - ctx->bar_start_sec;
+    if (dt < 0 || dt > ctx->bar_duration_sec) return 0;
 
     if (ctx->mode == 1 && ctx->history_len > 1) {
-        /* replay：浮点索引在历史点间大圆插值，alt/vel/heading 线性插值 */
+        /* replay：浮点索引在历史点间大圆插值，alt/vel/heading 线性插值。
+         * 历史点已含 VTOL/悬停(由 track_generator 生成)，无需分阶段处理。 */
+        double p = dt / ctx->bar_duration_sec;
         int N = ctx->history_len;
         double fIdx = p * (N - 1);
         int i = (int)floor(fIdx);
@@ -128,19 +131,79 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
         out->ts = vtime;
         return 1;
     }
-    /* projection：沿航线行进 p*route_len 米 */
-    RouteProj rp;
-    if (!project_along_route(ctx->wps, ctx->n_wp, p * ctx->route_len, &rp)) return 0;
-    out->lat = rp.lat;
-    out->lon = rp.lon;
-    /* 高度剖面(爬升→巡航→下降)：根据航程进度计算当前飞行高度，
-     * 使仿真页飞机标牌的高度随飞行过程动态变化 */
+
+    /* === projection 模式：分阶段计算位置 === */
     double flight_alt = ctx->flight_altitude > 0 ? (double)ctx->flight_altitude : 3000.0;
     double spd_ms     = ctx->flight_speed > 0 ? (double)ctx->flight_speed : 200.0;
-    out->alt = compute_alt_profile(p * ctx->route_len, ctx->route_len,
-                                    flight_alt, spd_ms, NULL);
-    out->vel = spd_ms;
+
+    /* 阶段1：VTOL 垂直起飞(在 wps[0] 原地爬升) */
+    if (ctx->vtol_capable && ctx->vtol_takeoff_sec > 0 && dt < ctx->vtol_takeoff_sec) {
+        out->lat = ctx->wps[0].lat;
+        out->lon = ctx->wps[0].lon;
+        out->alt = flight_alt * (dt / ctx->vtol_takeoff_sec);
+        out->vel = 0;
+        out->heading = 0;
+        out->ts = vtime;
+        return 1;
+    }
+
+    /* 阶段4：VTOL 垂直降落(在 wps[n-1] 原地下降) */
+    if (ctx->vtol_capable && ctx->vtol_landing_sec > 0 &&
+        dt > ctx->bar_duration_sec - ctx->vtol_landing_sec) {
+        double landing_elapsed = dt - (ctx->bar_duration_sec - ctx->vtol_landing_sec);
+        out->lat = ctx->wps[ctx->n_wp - 1].lat;
+        out->lon = ctx->wps[ctx->n_wp - 1].lon;
+        out->alt = flight_alt * (1.0 - landing_elapsed / ctx->vtol_landing_sec);
+        out->vel = 0;
+        out->heading = 0;
+        out->ts = vtime;
+        return 1;
+    }
+
+    /* 阶段2+3：巡航段(逐段插值) + 悬停 */
+    double cruise_elapsed = dt - ctx->vtol_takeoff_sec;
+    double dist;
+
+    if (ctx->hover_sec > 0 && ctx->hover_point_idx > 0 &&
+        ctx->hover_point_idx < ctx->n_wp) {
+        double time_to_hover = ctx->hover_dist / spd_ms;
+        if (cruise_elapsed < time_to_hover) {
+            /* 悬停前巡航 */
+            dist = cruise_elapsed * spd_ms;
+        } else if (cruise_elapsed < time_to_hover + ctx->hover_sec) {
+            /* 悬停中：停留在 hover_point_idx 航点 */
+            int hi = ctx->hover_point_idx;
+            out->lat = ctx->wps[hi].lat;
+            out->lon = ctx->wps[hi].lon;
+            out->alt = flight_alt;
+            out->vel = 0;
+            out->heading = bearing(ctx->wps[hi-1].lat, ctx->wps[hi-1].lon,
+                                   ctx->wps[hi].lat, ctx->wps[hi].lon);
+            out->ts = vtime;
+            return 1;
+        } else {
+            /* 悬停后巡航：扣除悬停时间 */
+            dist = (cruise_elapsed - ctx->hover_sec) * spd_ms;
+        }
+    } else {
+        dist = cruise_elapsed * spd_ms;
+    }
+
+    /* 沿航线行进 dist 米 */
+    RouteProj rp;
+    if (!project_along_route(ctx->wps, ctx->n_wp, dist, &rp)) return 0;
+    out->lat = rp.lat;
+    out->lon = rp.lon;
     out->heading = rp.heading;
+
+    /* 高度剖面：固定翼用 climb_rate/descent_rate(梯形)，VTOL 恒高 */
+    AltProfileParams alt_params = {
+        ctx->climb_rate, ctx->descent_rate, ctx->vtol_capable
+    };
+    double vrate = 0;
+    out->alt = compute_alt_profile(dist, ctx->route_len,
+                                    flight_alt, spd_ms, &vrate, &alt_params);
+    out->vel = spd_ms;
     out->ts = vtime;
     return 1;
 }
@@ -202,34 +265,35 @@ static int sim_build_plan_ctx(int plan_id, const char *start_time_override,
     ctx->color_idx = color_idx;
     const char *hex = SIM_TRACK_COLORS[color_idx % SIM_COLOR_N];
     snprintf(ctx->color_hex, sizeof(ctx->color_hex), "%s", hex);
+    ctx->hover_point_idx = -1;  /* 默认不悬停 */
 
-    /* 一次性 JOIN 取出全部字段(含 aircraft_category/route_id/name/start_time) */
-    char plan_name[64] = {0}, start_time[32] = {0}, icao24[16] = {0};
-    char callsign[32] = {0}, ac_cat[32] = {0}, wps_json[8192] = {0}, direction[16] = {0};
-    int aircraft_id = 0, route_id = 0, flight_alt = 0, flight_spd = 0;
-    if (db_plan_get_sim_detail(plan_id, plan_name, sizeof(plan_name),
-                               &aircraft_id, &route_id, start_time, sizeof(start_time),
-                               icao24, sizeof(icao24), callsign, sizeof(callsign),
-                               ac_cat, sizeof(ac_cat),
-                               &flight_alt, &flight_spd,
-                               wps_json, sizeof(wps_json),
-                               direction, sizeof(direction)) != 0) {
-        return -1;
-    }
-    ctx->route_id = route_id;
-    ctx->aircraft_id = aircraft_id;
-    ctx->flight_altitude = flight_alt;
-    ctx->flight_speed = flight_spd;
-    snprintf(ctx->direction, sizeof(ctx->direction), "%s", direction);
-    snprintf(ctx->plan_name, sizeof(ctx->plan_name), "%s", plan_name);
-    snprintf(ctx->callsign, sizeof(ctx->callsign), "%s", callsign);
-    snprintf(ctx->icao24, sizeof(ctx->icao24), "%s", icao24);
-    snprintf(ctx->aircraft_category, sizeof(ctx->aircraft_category), "%s", ac_cat);
+    /* 一次性 JOIN 取出全部字段(含性能+悬停参数) */
+    PlanDetail d = {0};
+    if (db_plan_get_sim_detail(plan_id, &d) != 0) return -1;
+
+    ctx->route_id         = d.route_id;
+    ctx->aircraft_id      = d.aircraft_id;
+    ctx->flight_altitude  = d.flight_altitude;
+    ctx->flight_speed     = d.flight_speed;
+    snprintf(ctx->direction, sizeof(ctx->direction), "%s", d.direction);
+    snprintf(ctx->plan_name, sizeof(ctx->plan_name), "%s", d.plan_name);
+    snprintf(ctx->callsign, sizeof(ctx->callsign), "%s", d.callsign);
+    snprintf(ctx->icao24, sizeof(ctx->icao24), "%s", d.icao24);
+    snprintf(ctx->aircraft_category, sizeof(ctx->aircraft_category), "%s", d.aircraft_category);
+    /* 性能参数 */
+    ctx->climb_rate       = d.climb_rate;
+    ctx->descent_rate     = d.descent_rate;
+    ctx->vert_climb_rate  = d.vert_climb_rate;
+    ctx->vtol_capable     = d.vtol_capable;
+    /* 悬停参数 */
+    ctx->hover_point_idx  = d.hover_point_idx;
+    ctx->hover_duration   = d.hover_duration;
 
     /* 解析航点 */
-    ctx->n_wp = parse_waypoints(wps_json, ctx->wps, SIM_MAX_WAYPOINTS);
-    /* reverse 时反转航点(与 track_generator.c 一致) */
-    if (strcmp(direction, "reverse") == 0 && ctx->n_wp > 1) {
+    ctx->n_wp = parse_waypoints(d.waypoints, ctx->wps, SIM_MAX_WAYPOINTS);
+    /* reverse 时反转航点(与 track_generator.c 一致)。
+     * hover_point_idx 不需翻转：前端提交的是反转后序号(与 direction 处理一致)。 */
+    if (strcmp(d.direction, "reverse") == 0 && ctx->n_wp > 1) {
         for (int i = 0, j = ctx->n_wp - 1; i < j; i++, j--) {
             Waypoint tmp = ctx->wps[i];
             ctx->wps[i] = ctx->wps[j];
@@ -245,19 +309,67 @@ static int sim_build_plan_ctx(int plan_id, const char *start_time_override,
     ctx->history_len = hist_n;
     ctx->mode = (hist_n > 1) ? 1 : 0;
 
+    /* 回放模式：只保留最后一次连续飞行段。
+     * 计划多次启停会在 adsb_messages 中积累多段飞行数据，中间有大时间间隔
+     * (停止期间)和位置跳变(每次重启从航线起点开始)。若直接用首末时间戳算
+     * bar_duration_sec，时间轴会被停止间隔和多段飞行拉长到远超单次飞行时长，
+     * 导致飞机在时间轴前段就飞到航线末尾，比例严重失调。
+     * 解决：找到最后一个>60秒的间隔，只保留其后(最后一次飞行)的数据。 */
+    if (ctx->mode == 1 && hist_n > 1) {
+        int last_seg_start = 0;
+        for (int i = 1; i < hist_n; i++) {
+            if (ctx->history[i].ts - ctx->history[i-1].ts > 60.0)
+                last_seg_start = i;
+        }
+        if (last_seg_start > 0) {
+            int new_len = hist_n - last_seg_start;
+            memmove(ctx->history, ctx->history + last_seg_start,
+                    new_len * sizeof(SimPoint));
+            ctx->history_len = new_len;
+            hist_n = new_len;
+        }
+    }
+
+    /* 预计算投影模式时段(VTOL 起飞/降落 + 巡航 + 悬停) */
+    double flight_alt = d.flight_altitude > 0 ? (double)d.flight_altitude : 3000.0;
+    double spd = d.flight_speed > 0 ? (double)d.flight_speed : 200.0;
+    ctx->cruise_sec = spd > 0 ? ctx->route_len / spd : 0;
+    ctx->hover_sec  = (ctx->hover_point_idx >= 0 && ctx->hover_duration > 0)
+                      ? (double)ctx->hover_duration : 0.0;
+    if (ctx->vtol_capable && flight_alt > 0) {
+        double vr = ctx->vert_climb_rate > 0 ? ctx->vert_climb_rate : 5.0;
+        ctx->vtol_takeoff_sec  = flight_alt / vr;
+        ctx->vtol_landing_sec  = flight_alt / vr;
+    } else {
+        ctx->vtol_takeoff_sec  = 0;
+        ctx->vtol_landing_sec  = 0;
+    }
+    /* 悬停距离：起点到 hover_point_idx 航点的累计距离 */
+    if (ctx->hover_sec > 0 && ctx->hover_point_idx > 0 && ctx->hover_point_idx < ctx->n_wp) {
+        double hd = 0;
+        for (int i = 0; i < ctx->hover_point_idx; i++)
+            hd += gc_distance(ctx->wps[i].lat, ctx->wps[i].lon,
+                              ctx->wps[i+1].lat, ctx->wps[i+1].lon);
+        ctx->hover_dist = hd;
+    } else {
+        ctx->hover_dist = 0;
+    }
+
     /* 计算 bar_start_sec / bar_duration_sec */
     if (ctx->mode == 1) {
-        /* replay：bar 起点用历史首点的当天秒数，时长=末点-首点 */
+        /* replay：bar 起点用历史首点(已截取到最后一次飞行段)的当天秒数，
+         * 时长=末点-首点。历史点已含 VTOL/悬停(由 track_generator 生成)。 */
         ctx->bar_start_sec = sec_of_day(ctx->history[0].ts);
         ctx->bar_duration_sec = ctx->history[hist_n - 1].ts - ctx->history[0].ts;
     } else {
-        /* projection：bar 起点用 start_time 的当天秒数，时长=航线长/速度 */
+        /* projection：bar 起点用 start_time 的当天秒数，
+         * 时长 = VTOL起飞 + 巡航 + 悬停 + VTOL降落 */
         const char *st_str = (start_time_override && start_time_override[0])
-                             ? start_time_override : start_time;
+                             ? start_time_override : d.start_time;
         time_t st_epoch = parse_datetime(st_str);
         ctx->bar_start_sec = (st_epoch >= 0) ? sec_of_day((double)st_epoch) : 0;
-        double spd = flight_spd > 0 ? (double)flight_spd : 200.0;
-        ctx->bar_duration_sec = spd > 0 ? ctx->route_len / spd : 0;
+        ctx->bar_duration_sec = ctx->vtol_takeoff_sec + ctx->cruise_sec
+                              + ctx->hover_sec + ctx->vtol_landing_sec;
     }
     /* 规范化：start_time 在昨天/明天时 barStartSec 超出 [0, DAY_S]，回零确保可见 */
     if (ctx->bar_start_sec < 0 || ctx->bar_start_sec >= SIM_DAY_S) {

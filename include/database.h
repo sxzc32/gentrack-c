@@ -63,23 +63,71 @@ int db_airspace_check_violation(double lat, double lon,
                                 int *out_as_id, char *out_name, size_t name_len);
 
 /* ---------- 飞行器 ---------- */
+/* 飞行器性能参数聚合(避免 create/update 函数签名爆炸)。
+ * update 时：数值 <=0 或 perf_envelope 空串表示不更新对应列。 */
+typedef struct {
+    int    max_altitude;
+    int    max_speed;
+    double climb_rate;          /* m/s, 默认5 */
+    double descent_rate;        /* m/s, 默认5 */
+    double turn_rate;           /* deg/s, 仅存储 */
+    int    vtol_capable;        /* 0/1 */
+    double vert_climb_rate;     /* m/s, VTOL用 */
+    int    endurance_sec;
+    int    max_range_km;
+    double payload_kg;
+    char   perf_envelope[8192]; /* JSON 串 "[{alt,v_min,v_max},...]"，空串=无包线 */
+} AircraftPerf;
+
+/* 飞行计划详情(track_start / sim_build_plan_ctx 用，一次性 JOIN 取出全部字段)。
+ * hover_point_idx: -1=不悬停(对应 DB NULL) */
+typedef struct {
+    char   plan_name[64];
+    int    aircraft_id;
+    int    route_id;
+    char   start_time[32];
+    char   icao24[16];
+    char   callsign[32];
+    char   aircraft_category[32];
+    int    max_altitude;
+    int    max_speed;
+    int    flight_altitude;
+    int    flight_speed;
+    char   waypoints[8192];
+    char   direction[16];
+    /* 性能参数(新增) */
+    double climb_rate;
+    double descent_rate;
+    double vert_climb_rate;
+    int    vtol_capable;
+    /* 悬停(新增) */
+    int    hover_point_idx;     /* -1=不悬停 */
+    int    hover_duration;
+} PlanDetail;
+
 int db_aircraft_create(const char *icao24, const char *callsign,
                        const char *aircraft_type, const char *aircraft_category,
                        const char *registration,
-                       int max_altitude, int max_speed, int user_id, int *out_id);
+                       const AircraftPerf *perf, int user_id, int *out_id);
 char *db_aircraft_list(int user_id);
 char *db_aircraft_get(int id);
 int db_aircraft_update(int id, const char *callsign, const char *aircraft_type,
                        const char *aircraft_category, const char *registration,
-                       int max_altitude, int max_speed);
+                       const AircraftPerf *perf);
 int db_aircraft_delete(int id);
+/* 取某飞行器的 perf_envelope 原始 JSON 字符串，caller 释放。无包线返回 strdup("") */
+char *db_aircraft_get_envelope(int aircraft_id);
+/* 取某飞行器的 aircraft_category 到 out_cat，返回 0=成功 */
+int db_aircraft_get_category(int aircraft_id, char *out_cat, size_t s);
 
 /* ---------- 飞行计划 ---------- */
 /* status: created / running / stopped / terminated / finished
  * direction: "forward"(正向,航点1→N) / "reverse"(反向,航点N→1)，NULL/空按 forward */
 int db_plan_create(const char *name, int aircraft_id, int route_id,
                    const char *start_time, int flight_altitude, int flight_speed,
-                   const char *direction, int user_id, int *out_id);
+                   const char *direction,
+                   int hover_point_idx, int hover_duration,
+                   int user_id, int *out_id);
 int db_plan_update_status(int id, const char *status);
 /* 启动 fail-safe：把所有 status='running' 的计划重置为 'stopped'。
  * 后端重启后内存线程已丢失，DB 残留的 running 会变成"幽灵计划"(无线程但显示运行中)。
@@ -96,13 +144,9 @@ char *db_plan_list_scheduled(void);
 int db_plan_claim_scheduled(int id);
 char *db_plan_list(int user_id);
 char *db_plan_get(int id);
-/* 查询某飞行计划对应的航线 waypoints 与飞行器信息（用于航迹生成） */
-int db_plan_get_detail(int plan_id, char *out_icao24, size_t s1,
-                       char *out_callsign, size_t s2,
-                       int *out_max_speed, int *out_max_alt,
-                       int *out_flight_altitude, int *out_flight_speed,
-                       char *out_waypoints, size_t s3,
-                       char *out_direction, size_t s4);
+/* 查询某飞行计划详情(含飞行器性能+悬停参数，用于航迹生成)。
+ * 返回 0=成功(out 填充)，-1=不存在/错误 */
+int db_plan_get_detail(int plan_id, PlanDetail *out);
 int db_plan_delete(int id);
 
 /* ---------- ADSB 报文 ---------- */
@@ -140,17 +184,9 @@ char *db_adsb_list_asc(int flight_plan_id, int limit);
 /* 仿真专用: 只查 lat/lon/alt/vel/heading/timestamp, 用窗口函数均匀采样到 limit 条,
  * 避免加载全量 raw_message(每条~200B hex)阻塞全局 DB 互斥锁导致 HTTP 超时 */
 char *db_adsb_list_for_sim(int flight_plan_id, int limit);
-/* 仿真专用: 一次性 JOIN 取出构建 SimPlanCtx 所需全部字段(含 aircraft_category/route_id/name/start_time) */
-int db_plan_get_sim_detail(int plan_id,
-                           char *out_name, size_t s_name,
-                           int *out_aircraft_id, int *out_route_id,
-                           char *out_start_time, size_t s_st,
-                           char *out_icao24, size_t s_ic,
-                           char *out_callsign, size_t s_cs,
-                           char *out_aircraft_category, size_t s_cat,
-                           int *out_flight_altitude, int *out_flight_speed,
-                           char *out_waypoints, size_t s_wps,
-                           char *out_direction, size_t s_dir);
+/* 仿真专用: 一次性 JOIN 取出构建 SimPlanCtx 所需全部字段(含性能+悬停)。
+ * 返回 0=成功(out 填充)，-1=不存在/错误 */
+int db_plan_get_sim_detail(int plan_id, PlanDetail *out);
 /* 查询当前活跃告警(status=active)，返回 JSON 数组，caller 释放 */
 char *db_alert_list_active(void);
 /* 实时预警列表(flight_plan_id IS NULL，与飞行计划无关)，caller 释放 */

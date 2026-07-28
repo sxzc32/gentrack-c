@@ -663,7 +663,7 @@ int db_airspace_check_violation(double lat, double lon,
 int db_aircraft_create(const char *icao24, const char *callsign,
                        const char *aircraft_type, const char *aircraft_category,
                        const char *registration,
-                       int max_altitude, int max_speed, int user_id, int *out_id)
+                       const AircraftPerf *perf, int user_id, int *out_id)
 {
     if (!g_conn) return -1;
     char *e_ic = esc(icao24);
@@ -672,11 +672,37 @@ int db_aircraft_create(const char *icao24, const char *callsign,
     const char *cat = aircraft_category ? aircraft_category : "fixed_wing";
     char *e_cat = esc(cat);
     char *e_rg = esc(registration ? registration : "");
-    char sql[1024];
+
+    int max_alt = (perf && perf->max_altitude > 0) ? perf->max_altitude : 12000;
+    int max_spd = (perf && perf->max_speed    > 0) ? perf->max_speed    : 900;
+    double climb   = (perf && perf->climb_rate   > 0) ? perf->climb_rate   : 5.0;
+    double descend = (perf && perf->descent_rate > 0) ? perf->descent_rate : 5.0;
+    double turn    = (perf && perf->turn_rate    > 0) ? perf->turn_rate    : 3.0;
+    int    vtol    = (perf) ? perf->vtol_capable : 0;
+    double vclimb  = (perf && perf->vert_climb_rate > 0) ? perf->vert_climb_rate : 5.0;
+    int    endur   = (perf) ? perf->endurance_sec : 0;
+    int    range   = (perf) ? perf->max_range_km  : 0;
+    double payload = (perf) ? perf->payload_kg    : 0.0;
+
+    /* perf_envelope: 空串写 NULL，否则转义后 '::json' 转型 */
+    char env_sql[16384];
+    if (perf && perf->perf_envelope[0]) {
+        char *e_env = esc(perf->perf_envelope);
+        snprintf(env_sql, sizeof(env_sql), "'%s'::json", e_env);
+        free(e_env);
+    } else {
+        snprintf(env_sql, sizeof(env_sql), "NULL");
+    }
+
+    char sql[20480];
     snprintf(sql, sizeof(sql),
-             "INSERT INTO aircrafts(icao24,callsign,aircraft_type,aircraft_category,registration,max_altitude,max_speed,user_id) "
-             "VALUES('%s','%s','%s','%s','%s',%d,%d,%d) RETURNING id",
-             e_ic, e_cs, e_ty, e_cat, e_rg, max_altitude, max_speed, user_id);
+             "INSERT INTO aircrafts(icao24,callsign,aircraft_type,aircraft_category,registration,"
+             "max_altitude,max_speed,climb_rate,descent_rate,turn_rate,vtol_capable,vert_climb_rate,"
+             "perf_envelope,endurance_sec,max_range_km,payload_kg,user_id) "
+             "VALUES('%s','%s','%s','%s','%s',%d,%d,%.2f,%.2f,%.2f,%s,%.2f,%s,%d,%d,%.2f,%d) RETURNING id",
+             e_ic, e_cs, e_ty, e_cat, e_rg, max_alt, max_spd,
+             climb, descend, turn, vtol ? "TRUE" : "FALSE", vclimb,
+             env_sql, endur, range, payload, user_id);
     free(e_ic); free(e_cs); free(e_ty); free(e_cat); free(e_rg);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
@@ -697,30 +723,46 @@ int db_aircraft_create(const char *icao24, const char *callsign,
 char *db_aircraft_list(int user_id)
 {
     if (!g_conn) return NULL;
-    char sql[256];
-    if (user_id > 0) {
-        snprintf(sql, sizeof(sql),
-                 "SELECT id,icao24,callsign,aircraft_type,aircraft_category,registration,max_altitude,max_speed "
-                 "FROM aircrafts WHERE user_id=%d ORDER BY id ASC", user_id);
-    } else {
-        snprintf(sql, sizeof(sql),
-                 "SELECT id,icao24,callsign,aircraft_type,aircraft_category,registration,max_altitude,max_speed "
-                 "FROM aircrafts ORDER BY id ASC");
-    }
+    char sql[512];
+    const char *cols =
+        "SELECT id,icao24,callsign,aircraft_type,aircraft_category,registration,"
+        "max_altitude,max_speed,climb_rate,descent_rate,turn_rate,vtol_capable,"
+        "vert_climb_rate,perf_envelope::text,endurance_sec,max_range_km,payload_kg "
+        "FROM aircrafts";
+    if (user_id > 0)
+        snprintf(sql, sizeof(sql), "%s WHERE user_id=%d ORDER BY id ASC", cols, user_id);
+    else
+        snprintf(sql, sizeof(sql), "%s ORDER BY id ASC", cols);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
     char *out = NULL;
     if (PQresultStatus(r) == PGRES_TUPLES_OK) {
         int n = PQntuples(r);
-        size_t cap = 4096; out = malloc(cap); size_t off = 0;
+        size_t cap = 8192; out = malloc(cap); size_t off = 0;
         off += snprintf(out+off, cap-off, "[");
         for (int i = 0; i < n; i++) {
-            char buf[1024];
+            /* perf_envelope 列序 13，NULL 时输出 null，否则输出原始 JSON */
+            int env_null = PQgetisnull(r, i, 13);
+            const char *env_val = env_null ? "null" : PQgetvalue(r, i, 13);
+            const char *vtol_val = PQgetvalue(r, i, 11);
+            char buf[20480];
             int m = snprintf(buf, sizeof(buf),
                 "%s{\"id\":%s,\"icao24\":\"%s\",\"callsign\":\"%s\",\"aircraft_type\":\"%s\","
-                "\"aircraft_category\":\"%s\",\"registration\":\"%s\",\"max_altitude\":%s,\"max_speed\":%s}",
-                i ? "," : "", PQgetvalue(r,i,0), PQgetvalue(r,i,1), PQgetvalue(r,i,2),
-                PQgetvalue(r,i,3), PQgetvalue(r,i,4), PQgetvalue(r,i,5), PQgetvalue(r,i,6), PQgetvalue(r,i,7));
+                "\"aircraft_category\":\"%s\",\"registration\":\"%s\","
+                "\"max_altitude\":%s,\"max_speed\":%s,"
+                "\"climb_rate\":%s,\"descent_rate\":%s,\"turn_rate\":%s,"
+                "\"vtol_capable\":%s,\"vert_climb_rate\":%s,"
+                "\"perf_envelope\":%s,"
+                "\"endurance_sec\":%s,\"max_range_km\":%s,\"payload_kg\":%s}",
+                i ? "," : "",
+                PQgetvalue(r,i,0), PQgetvalue(r,i,1), PQgetvalue(r,i,2),
+                PQgetvalue(r,i,3), PQgetvalue(r,i,4), PQgetvalue(r,i,5),
+                PQgetvalue(r,i,6), PQgetvalue(r,i,7),
+                PQgetvalue(r,i,8), PQgetvalue(r,i,9), PQgetvalue(r,i,10),
+                (strcmp(vtol_val,"t")==0||strcmp(vtol_val,"true")==0)?"true":"false",
+                PQgetvalue(r,i,12),
+                env_val,
+                PQgetvalue(r,i,14), PQgetvalue(r,i,15), PQgetvalue(r,i,16));
             while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
             memcpy(out+off, buf, m); off += m;
         }
@@ -734,20 +776,38 @@ char *db_aircraft_list(int user_id)
 char *db_aircraft_get(int id)
 {
     if (!g_conn) return NULL;
-    char sql[256];
+    char sql[512];
     snprintf(sql, sizeof(sql),
-             "SELECT id,icao24,callsign,aircraft_type,aircraft_category,registration,max_altitude,max_speed,user_id "
+             "SELECT id,icao24,callsign,aircraft_type,aircraft_category,registration,"
+             "max_altitude,max_speed,climb_rate,descent_rate,turn_rate,vtol_capable,"
+             "vert_climb_rate,perf_envelope::text,endurance_sec,max_range_km,payload_kg,user_id "
              "FROM aircrafts WHERE id=%d", id);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
     char *out = NULL;
     if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) {
-        out = malloc(1024);
-        snprintf(out, 1024,
+        int env_null = PQgetisnull(r, 0, 13);
+        const char *env_val = env_null ? "null" : PQgetvalue(r, 0, 13);
+        const char *vtol_val = PQgetvalue(r, 0, 11);
+        out = malloc(20480);
+        snprintf(out, 20480,
                  "{\"id\":%s,\"icao24\":\"%s\",\"callsign\":\"%s\",\"aircraft_type\":\"%s\","
-                 "\"aircraft_category\":\"%s\",\"registration\":\"%s\",\"max_altitude\":%s,\"max_speed\":%s,\"user_id\":%s}",
+                 "\"aircraft_category\":\"%s\",\"registration\":\"%s\","
+                 "\"max_altitude\":%s,\"max_speed\":%s,"
+                 "\"climb_rate\":%s,\"descent_rate\":%s,\"turn_rate\":%s,"
+                 "\"vtol_capable\":%s,\"vert_climb_rate\":%s,"
+                 "\"perf_envelope\":%s,"
+                 "\"endurance_sec\":%s,\"max_range_km\":%s,\"payload_kg\":%s,"
+                 "\"user_id\":%s}",
                  PQgetvalue(r,0,0), PQgetvalue(r,0,1), PQgetvalue(r,0,2), PQgetvalue(r,0,3),
-                 PQgetvalue(r,0,4), PQgetvalue(r,0,5), PQgetvalue(r,0,6), PQgetvalue(r,0,7), PQgetvalue(r,0,8));
+                 PQgetvalue(r,0,4), PQgetvalue(r,0,5),
+                 PQgetvalue(r,0,6), PQgetvalue(r,0,7),
+                 PQgetvalue(r,0,8), PQgetvalue(r,0,9), PQgetvalue(r,0,10),
+                 (strcmp(vtol_val,"t")==0||strcmp(vtol_val,"true")==0)?"true":"false",
+                 PQgetvalue(r,0,12),
+                 env_val,
+                 PQgetvalue(r,0,14), PQgetvalue(r,0,15), PQgetvalue(r,0,16),
+                 PQgetvalue(r,0,17));
     }
     PQclear(r);
     DB_UNLOCK();
@@ -756,10 +816,10 @@ char *db_aircraft_get(int id)
 
 int db_aircraft_update(int id, const char *callsign, const char *aircraft_type,
                        const char *aircraft_category, const char *registration,
-                       int max_altitude, int max_speed)
+                       const AircraftPerf *perf)
 {
     if (!g_conn) return -1;
-    char sets[1024] = {0};
+    char sets[4096] = {0};
     if (callsign) {
         char *e = esc(callsign); snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "callsign='%s',", e); free(e);
     }
@@ -772,15 +832,33 @@ int db_aircraft_update(int id, const char *callsign, const char *aircraft_type,
     if (registration) {
         char *e = esc(registration); snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "registration='%s',", e); free(e);
     }
-    if (max_altitude > 0) snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "max_altitude=%d,", max_altitude);
-    if (max_speed > 0)    snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "max_speed=%d,", max_speed);
+    if (perf) {
+        if (perf->max_altitude > 0) snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "max_altitude=%d,", perf->max_altitude);
+        if (perf->max_speed    > 0) snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "max_speed=%d,", perf->max_speed);
+        if (perf->climb_rate     > 0) snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "climb_rate=%.2f,", perf->climb_rate);
+        if (perf->descent_rate   > 0) snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "descent_rate=%.2f,", perf->descent_rate);
+        if (perf->turn_rate       > 0) snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "turn_rate=%.2f,", perf->turn_rate);
+        if (perf->vert_climb_rate > 0) snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "vert_climb_rate=%.2f,", perf->vert_climb_rate);
+        if (perf->endurance_sec   > 0) snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "endurance_sec=%d,", perf->endurance_sec);
+        if (perf->max_range_km    > 0) snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "max_range_km=%d,", perf->max_range_km);
+        if (perf->payload_kg      > 0) snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "payload_kg=%.2f,", perf->payload_kg);
+        /* vtol_capable: 始终更新(0/1 都有意义) */
+        snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "vtol_capable=%s,", perf->vtol_capable ? "TRUE" : "FALSE");
+        /* perf_envelope: 空串=不更新，非空串=更新为 JSON */
+        if (perf->perf_envelope[0]) {
+            char *e_env = esc(perf->perf_envelope);
+            snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "perf_envelope='%s'::json,", e_env);
+            free(e_env);
+        }
+    }
     if (strlen(sets) == 0) return 0;
-    sets[strlen(sets)-1] = '\0';
-    char sql[1536];
+    sets[strlen(sets)-1] = '\0';  /* 去尾逗号 */
+    char sql[5120];
     snprintf(sql, sizeof(sql), "UPDATE aircrafts SET %s,updated_at=now() WHERE id=%d", sets, id);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
     int ret = (PQresultStatus(r) == PGRES_COMMAND_OK) ? 0 : -1;
+    if (ret != 0) fprintf(stderr, "[db] aircraft update: %s\n", PQerrorMessage(g_conn));
     PQclear(r);
     DB_UNLOCK();
     return ret;
@@ -799,23 +877,73 @@ int db_aircraft_delete(int id)
     return ret;
 }
 
+/* 取某飞行器的 perf_envelope 原始 JSON 字符串，caller 释放。无包线返回 strdup("") */
+char *db_aircraft_get_envelope(int aircraft_id)
+{
+    if (!g_conn) return strdup("");
+    char sql[256];
+    snprintf(sql, sizeof(sql),
+             "SELECT perf_envelope::text FROM aircrafts WHERE id=%d", aircraft_id);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    char *out = strdup("");
+    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) {
+        if (!PQgetisnull(r, 0, 0)) {
+            free(out);
+            out = strdup(PQgetvalue(r, 0, 0));
+        }
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return out;
+}
+
+/* 取某飞行器的 aircraft_category 到 out_cat，返回 0=成功 */
+int db_aircraft_get_category(int aircraft_id, char *out_cat, size_t s)
+{
+    if (!g_conn || !out_cat || s == 0) return -1;
+    out_cat[0] = '\0';
+    char sql[256];
+    snprintf(sql, sizeof(sql),
+             "SELECT aircraft_category FROM aircrafts WHERE id=%d", aircraft_id);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int ret = -1;
+    if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) {
+        snprintf(out_cat, s, "%s", PQgetisnull(r, 0, 0) ? "fixed_wing" : PQgetvalue(r, 0, 0));
+        ret = 0;
+    }
+    PQclear(r);
+    DB_UNLOCK();
+    return ret;
+}
+
 /* ============================ 飞行计划 ============================ */
 
 int db_plan_create(const char *name, int aircraft_id, int route_id,
                    const char *start_time, int flight_altitude, int flight_speed,
-                   const char *direction, int user_id, int *out_id)
+                   const char *direction,
+                   int hover_point_idx, int hover_duration,
+                   int user_id, int *out_id)
 {
     if (!g_conn) return -1;
     char *e_name = esc(name);
     char *e_st   = esc(start_time);
     /* direction: 仅 "reverse" 视为反向，其余(含 NULL/空)一律按 forward */
     const char *dir_val = (direction && strcmp(direction, "reverse") == 0) ? "reverse" : "forward";
+    /* hover_point_idx: < 0 时写 NULL(不悬停) */
+    char hover_idx_sql[32];
+    if (hover_point_idx >= 0)
+        snprintf(hover_idx_sql, sizeof(hover_idx_sql), "%d", hover_point_idx);
+    else
+        snprintf(hover_idx_sql, sizeof(hover_idx_sql), "NULL");
     char sql[1024];
     snprintf(sql, sizeof(sql),
              "INSERT INTO flight_plans(name,aircraft_id,route_id,start_time,status,"
-             "flight_altitude,flight_speed,direction,user_id) "
-             "VALUES('%s',%d,%d,'%s','created',%d,%d,'%s',%d) RETURNING id",
-             e_name, aircraft_id, route_id, e_st, flight_altitude, flight_speed, dir_val, user_id);
+             "flight_altitude,flight_speed,direction,hover_point_idx,hover_duration,user_id) "
+             "VALUES('%s',%d,%d,'%s','created',%d,%d,'%s',%s,%d,%d) RETURNING id",
+             e_name, aircraft_id, route_id, e_st, flight_altitude, flight_speed,
+             dir_val, hover_idx_sql, hover_duration, user_id);
     free(e_name); free(e_st);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
@@ -963,14 +1091,16 @@ char *db_plan_list(int user_id)
                  "SELECT p.id,p.name,p.aircraft_id,p.route_id,"
                  "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
                  "to_char(p.end_time,'YYYY-MM-DD HH24:MI:SS'),p.status,"
-                 "p.flight_altitude,p.flight_speed,p.direction "
+                 "p.flight_altitude,p.flight_speed,p.direction,"
+                 "p.hover_point_idx,p.hover_duration "
                  "FROM flight_plans p WHERE p.user_id=%d ORDER BY p.id DESC", user_id);
     } else {
         snprintf(sql, sizeof(sql),
                  "SELECT p.id,p.name,p.aircraft_id,p.route_id,"
                  "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
                  "to_char(p.end_time,'YYYY-MM-DD HH24:MI:SS'),p.status,"
-                 "p.flight_altitude,p.flight_speed,p.direction "
+                 "p.flight_altitude,p.flight_speed,p.direction,"
+                 "p.hover_point_idx,p.hover_duration "
                  "FROM flight_plans p ORDER BY p.id DESC");
     }
     DB_LOCK();
@@ -984,13 +1114,17 @@ char *db_plan_list(int user_id)
             char buf[1024];
             const char *et = PQgetisnull(r,i,5) ? "null" : PQgetvalue(r,i,5);
             const char *dir = PQgetisnull(r,i,9) ? "forward" : PQgetvalue(r,i,9);
+            /* hover_point_idx: NULL → -1(不悬停) */
+            const char *hidx = PQgetisnull(r,i,10) ? "-1" : PQgetvalue(r,i,10);
             int m = snprintf(buf, sizeof(buf),
                 "%s{\"id\":%s,\"name\":\"%s\",\"aircraft_id\":%s,\"route_id\":%s,"
                 "\"start_time\":\"%s\",\"end_time\":\"%s\",\"status\":\"%s\","
-                "\"flight_altitude\":%s,\"flight_speed\":%s,\"direction\":\"%s\"}",
+                "\"flight_altitude\":%s,\"flight_speed\":%s,\"direction\":\"%s\","
+                "\"hover_point_idx\":%s,\"hover_duration\":%s}",
                 i ? "," : "", PQgetvalue(r,i,0), PQgetvalue(r,i,1), PQgetvalue(r,i,2),
                 PQgetvalue(r,i,3), PQgetvalue(r,i,4), et, PQgetvalue(r,i,6),
-                PQgetvalue(r,i,7), PQgetvalue(r,i,8), dir);
+                PQgetvalue(r,i,7), PQgetvalue(r,i,8), dir,
+                hidx, PQgetvalue(r,i,11));
             while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
             memcpy(out+off, buf, m); off += m;
         }
@@ -1009,7 +1143,8 @@ char *db_plan_get(int id)
              "SELECT p.id,p.name,p.aircraft_id,p.route_id,"
              "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
              "to_char(p.end_time,'YYYY-MM-DD HH24:MI:SS'),p.status,"
-             "p.flight_altitude,p.flight_speed,p.direction "
+             "p.flight_altitude,p.flight_speed,p.direction,"
+             "p.hover_point_idx,p.hover_duration "
              "FROM flight_plans p WHERE p.id=%d", id);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
@@ -1018,45 +1153,78 @@ char *db_plan_get(int id)
         out = malloc(1024);
         const char *et = PQgetisnull(r,0,5) ? "null" : PQgetvalue(r,0,5);
         const char *dir = PQgetisnull(r,0,9) ? "forward" : PQgetvalue(r,0,9);
+        const char *hidx = PQgetisnull(r,0,10) ? "-1" : PQgetvalue(r,0,10);
         snprintf(out, 1024,
                  "{\"id\":%s,\"name\":\"%s\",\"aircraft_id\":%s,\"route_id\":%s,"
                  "\"start_time\":\"%s\",\"end_time\":\"%s\",\"status\":\"%s\","
-                 "\"flight_altitude\":%s,\"flight_speed\":%s,\"direction\":\"%s\"}",
+                 "\"flight_altitude\":%s,\"flight_speed\":%s,\"direction\":\"%s\","
+                 "\"hover_point_idx\":%s,\"hover_duration\":%s}",
                  PQgetvalue(r,0,0), PQgetvalue(r,0,1), PQgetvalue(r,0,2),
                  PQgetvalue(r,0,3), PQgetvalue(r,0,4), et, PQgetvalue(r,0,6),
-                 PQgetvalue(r,0,7), PQgetvalue(r,0,8), dir);
+                 PQgetvalue(r,0,7), PQgetvalue(r,0,8), dir,
+                 hidx, PQgetvalue(r,0,11));
     }
     PQclear(r);
     DB_UNLOCK();
     return out;
 }
 
-int db_plan_get_detail(int plan_id, char *out_icao24, size_t s1,
-                       char *out_callsign, size_t s2,
-                       int *out_max_speed, int *out_max_alt,
-                       int *out_flight_altitude, int *out_flight_speed,
-                       char *out_waypoints, size_t s3,
-                       char *out_direction, size_t s4)
+/* 填充 PlanDetail 的公共辅助(两个 get_detail 函数共用同一 SQL)。
+ * 列序: 0=name 1=aircraft_id 2=route_id 3=start_time 4=icao24 5=callsign
+ *        6=aircraft_category 7=max_speed 8=max_altitude 9=flight_altitude
+ *        10=flight_speed 11=waypoints 12=direction
+ *        13=climb_rate 14=descent_rate 15=vert_climb_rate 16=vtol_capable
+ *        17=hover_point_idx 18=hover_duration */
+static void fill_plan_detail(PGresult *r, int row, PlanDetail *out)
 {
-    if (!g_conn) return -1;
+    snprintf(out->plan_name,  sizeof(out->plan_name),  "%s", PQgetvalue(r,row,0));
+    out->aircraft_id = atoi(PQgetvalue(r,row,1));
+    out->route_id    = atoi(PQgetvalue(r,row,2));
+    snprintf(out->start_time, sizeof(out->start_time), "%s", PQgetvalue(r,row,3));
+    snprintf(out->icao24,     sizeof(out->icao24),     "%s", PQgetvalue(r,row,4));
+    snprintf(out->callsign,   sizeof(out->callsign),   "%s", PQgetvalue(r,row,5));
+    snprintf(out->aircraft_category, sizeof(out->aircraft_category), "%s",
+             PQgetisnull(r,row,6) ? "fixed_wing" : PQgetvalue(r,row,6));
+    out->max_speed       = atoi(PQgetvalue(r,row,7));
+    out->max_altitude    = atoi(PQgetvalue(r,row,8));
+    out->flight_altitude = atoi(PQgetvalue(r,row,9));
+    out->flight_speed    = atoi(PQgetvalue(r,row,10));
+    snprintf(out->waypoints, sizeof(out->waypoints), "%s",
+             PQgetisnull(r,row,11) ? "[]" : PQgetvalue(r,row,11));
+    snprintf(out->direction, sizeof(out->direction), "%s",
+             PQgetisnull(r,row,12) ? "forward" : PQgetvalue(r,row,12));
+    out->climb_rate      = atof(PQgetvalue(r,row,13));
+    out->descent_rate    = atof(PQgetvalue(r,row,14));
+    out->vert_climb_rate = atof(PQgetvalue(r,row,15));
+    const char *vt = PQgetvalue(r,row,16);
+    out->vtol_capable = (strcmp(vt,"t")==0 || strcmp(vt,"true")==0) ? 1 : 0;
+    out->hover_point_idx = PQgetisnull(r,row,17) ? -1 : atoi(PQgetvalue(r,row,17));
+    out->hover_duration  = atoi(PQgetvalue(r,row,18));
+}
+
+/* 两个函数共用 SQL：一次性 JOIN 取全部字段(含性能+悬停) */
+static const char *PLAN_DETAIL_SQL =
+    "SELECT p.name,p.aircraft_id,p.route_id,"
+    "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
+    "a.icao24,a.callsign,a.aircraft_category,"
+    "a.max_speed,a.max_altitude,"
+    "p.flight_altitude,p.flight_speed,r.waypoints::text,p.direction,"
+    "a.climb_rate,a.descent_rate,a.vert_climb_rate,a.vtol_capable,"
+    "p.hover_point_idx,p.hover_duration "
+    "FROM flight_plans p JOIN aircrafts a ON a.id=p.aircraft_id "
+    "LEFT JOIN routes r ON r.id=p.route_id WHERE p.id=";
+
+int db_plan_get_detail(int plan_id, PlanDetail *out)
+{
+    if (!g_conn || !out) return -1;
+    memset(out, 0, sizeof(*out));
     char sql[512];
-    snprintf(sql, sizeof(sql),
-             "SELECT a.icao24,a.callsign,a.max_speed,a.max_altitude,"
-             "p.flight_altitude,p.flight_speed,r.waypoints::text,p.direction "
-             "FROM flight_plans p JOIN aircrafts a ON a.id=p.aircraft_id "
-             "LEFT JOIN routes r ON r.id=p.route_id WHERE p.id=%d", plan_id);
+    snprintf(sql, sizeof(sql), "%s%d", PLAN_DETAIL_SQL, plan_id);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
     int ret = -1;
     if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) {
-        if (out_icao24)   snprintf(out_icao24, s1, "%s", PQgetvalue(r,0,0));
-        if (out_callsign) snprintf(out_callsign, s2, "%s", PQgetvalue(r,0,1));
-        if (out_max_speed) *out_max_speed = atoi(PQgetvalue(r,0,2));
-        if (out_max_alt)   *out_max_alt   = atoi(PQgetvalue(r,0,3));
-        if (out_flight_altitude) *out_flight_altitude = atoi(PQgetvalue(r,0,4));
-        if (out_flight_speed)    *out_flight_speed    = atoi(PQgetvalue(r,0,5));
-        if (out_waypoints) snprintf(out_waypoints, s3, "%s", PQgetisnull(r,0,6) ? "[]" : PQgetvalue(r,0,6));
-        if (out_direction) snprintf(out_direction, s4, "%s", PQgetisnull(r,0,7) ? "forward" : PQgetvalue(r,0,7));
+        fill_plan_detail(r, 0, out);
         ret = 0;
     }
     PQclear(r);
@@ -1428,7 +1596,9 @@ char *db_adsb_list_for_sim(int flight_plan_id, int limit)
 {
     if (!g_conn || limit <= 0) return NULL;
     char sql[512];
-    /* cnt <= limit 时全取(无需采样); 否则按 rn % (cnt/limit) 均匀采样, 首尾各保 1 点 */
+    /* cnt <= limit 时全取(无需采样); 否则按 rn % (cnt/limit) 均匀采样, 首尾各保 1 点。
+     * 不加 LIMIT：整数除法 cnt/limit 向下取整会导致采样行数略多于 limit(如 26889/2000=13，
+     * 26889/13=2068>2000)，LIMIT 会截断尾部(最新)数据导致回放末段时间轴偏短。 */
     snprintf(sql, sizeof(sql),
         "SELECT latitude,longitude,altitude,velocity,heading,timestamp "
         "FROM ("
@@ -1436,8 +1606,8 @@ char *db_adsb_list_for_sim(int flight_plan_id, int limit)
         "  FROM adsb_messages WHERE flight_plan_id=%d"
         ") t "
         "WHERE cnt <= %d OR rn=1 OR rn=cnt OR rn %% GREATEST(cnt/%d,1)=0 "
-        "ORDER BY timestamp LIMIT %d",
-        flight_plan_id, limit, limit, limit + 1);
+        "ORDER BY timestamp",
+        flight_plan_id, limit, limit);
 
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
@@ -1463,43 +1633,19 @@ char *db_adsb_list_for_sim(int flight_plan_id, int limit)
     return out;
 }
 
-/* 仿真专用: 一次性 JOIN 取出构建 SimPlanCtx 所需全部字段 */
-int db_plan_get_sim_detail(int plan_id,
-                           char *out_name, size_t s_name,
-                           int *out_aircraft_id, int *out_route_id,
-                           char *out_start_time, size_t s_st,
-                           char *out_icao24, size_t s_ic,
-                           char *out_callsign, size_t s_cs,
-                           char *out_aircraft_category, size_t s_cat,
-                           int *out_flight_altitude, int *out_flight_speed,
-                           char *out_waypoints, size_t s_wps,
-                           char *out_direction, size_t s_dir)
+/* 仿真专用: 一次性 JOIN 取出构建 SimPlanCtx 所需全部字段(含性能+悬停)。
+ * 与 db_plan_get_detail 共用 SQL，返回 0=成功(out 填充)，-1=不存在/错误 */
+int db_plan_get_sim_detail(int plan_id, PlanDetail *out)
 {
-    if (!g_conn) return -1;
+    if (!g_conn || !out) return -1;
+    memset(out, 0, sizeof(*out));
     char sql[512];
-    snprintf(sql, sizeof(sql),
-             "SELECT p.name,p.aircraft_id,p.route_id,"
-             "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
-             "a.icao24,a.callsign,a.aircraft_category,"
-             "p.flight_altitude,p.flight_speed,r.waypoints::text,p.direction "
-             "FROM flight_plans p JOIN aircrafts a ON a.id=p.aircraft_id "
-             "LEFT JOIN routes r ON r.id=p.route_id WHERE p.id=%d", plan_id);
+    snprintf(sql, sizeof(sql), "%s%d", PLAN_DETAIL_SQL, plan_id);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
     int ret = -1;
     if (PQresultStatus(r) == PGRES_TUPLES_OK && PQntuples(r) > 0) {
-        if (out_name)      snprintf(out_name, s_name, "%s", PQgetvalue(r,0,0));
-        if (out_aircraft_id) *out_aircraft_id = atoi(PQgetvalue(r,0,1));
-        if (out_route_id)    *out_route_id    = atoi(PQgetvalue(r,0,2));
-        if (out_start_time)  snprintf(out_start_time, s_st, "%s", PQgetvalue(r,0,3));
-        if (out_icao24)      snprintf(out_icao24, s_ic, "%s", PQgetvalue(r,0,4));
-        if (out_callsign)    snprintf(out_callsign, s_cs, "%s", PQgetvalue(r,0,5));
-        if (out_aircraft_category) snprintf(out_aircraft_category, s_cat, "%s",
-                                            PQgetisnull(r,0,6) ? "fixed_wing" : PQgetvalue(r,0,6));
-        if (out_flight_altitude) *out_flight_altitude = atoi(PQgetvalue(r,0,7));
-        if (out_flight_speed)    *out_flight_speed    = atoi(PQgetvalue(r,0,8));
-        if (out_waypoints)   snprintf(out_waypoints, s_wps, "%s", PQgetisnull(r,0,9) ? "[]" : PQgetvalue(r,0,9));
-        if (out_direction)   snprintf(out_direction, s_dir, "%s", PQgetisnull(r,0,10) ? "forward" : PQgetvalue(r,0,10));
+        fill_plan_detail(r, 0, out);
         ret = 0;
     }
     PQclear(r);

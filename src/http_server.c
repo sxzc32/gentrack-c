@@ -6,6 +6,7 @@
 #include "auth.h"
 #include "adsb_codec.h"
 #include "track_generator.h"
+#include "geo_shared.h"
 #include "mqtt_client.h"
 #include "websocket_server.h"
 #include "sim_engine.h"
@@ -146,6 +147,23 @@ static int jint(cJSON *o, const char *key, int defv)
 {
     cJSON *j = cJSON_GetObjectItem(o, key);
     return (j && cJSON_IsNumber(j)) ? j->valueint : defv;
+}
+/* 取 JSON 字段浮点数，缺失返回 defv */
+static double jdbl(cJSON *o, const char *key, double defv)
+{
+    cJSON *j = cJSON_GetObjectItem(o, key);
+    return (j && cJSON_IsNumber(j)) ? j->valuedouble : defv;
+}
+/* 取 JSON 字段布尔值，缺失返回 defv */
+static int jbool(cJSON *o, const char *key, int defv)
+{
+    cJSON *j = cJSON_GetObjectItem(o, key);
+    if (!j) return defv;
+    if (cJSON_IsBool(j)) return cJSON_IsTrue(j) ? 1 : 0;
+    if (cJSON_IsNumber(j)) return j->valueint != 0 ? 1 : 0;
+    if (cJSON_IsString(j)) return (strcmp(j->valuestring, "true") == 0 ||
+                                   strcmp(j->valuestring, "1") == 0) ? 1 : 0;
+    return defv;
 }
 
 /* ---------- 路由处理 ---------- */
@@ -368,12 +386,26 @@ static struct MHD_Response *h_aircraft_create(ConnState *st, struct MHD_Connecti
     if (!root) return resp;
     const char *icao = jstr(root, "icao24");
     if (!icao) { cJSON_Delete(root); return err_response(400, 400, "icao24 不能为空", out_status); }
+    /* 聚合性能参数 */
+    AircraftPerf perf = {0};
+    perf.max_altitude    = jint(root, "max_altitude", 12000);
+    perf.max_speed       = jint(root, "max_speed", 900);
+    perf.climb_rate      = jdbl(root, "climb_rate", 5.0);
+    perf.descent_rate    = jdbl(root, "descent_rate", 5.0);
+    perf.turn_rate       = jdbl(root, "turn_rate", 3.0);
+    perf.vtol_capable    = jbool(root, "vtol_capable", 0);
+    perf.vert_climb_rate = jdbl(root, "vert_climb_rate", 5.0);
+    perf.endurance_sec   = jint(root, "endurance_sec", 0);
+    perf.max_range_km    = jint(root, "max_range_km", 0);
+    perf.payload_kg      = jdbl(root, "payload_kg", 0.0);
+    const char *env_str = jstr(root, "perf_envelope");
+    if (env_str) snprintf(perf.perf_envelope, sizeof(perf.perf_envelope), "%s", env_str);
+
     int id = 0;
     int rc = db_aircraft_create(icao, jstr(root, "callsign"),
                                 jstr(root, "aircraft_type"), jstr(root, "aircraft_category"),
                                 jstr(root, "registration"),
-                                jint(root, "max_altitude", 12000),
-                                jint(root, "max_speed", 900), uid, &id);
+                                &perf, uid, &id);
     cJSON_Delete(root);
     if (rc == -2) return err_response(409, 409, "icao24 已存在", out_status);
     if (rc != 0)  return err_response(500, 500, "创建失败", out_status);
@@ -401,10 +433,24 @@ static struct MHD_Response *h_aircraft_update(int id, ConnState *st, int *out_st
 {
     cJSON *root = parse_json_body(st, NULL, out_status);
     if (!root) return err_response(400, 400, "JSON 格式错误", out_status);
+    /* 聚合性能参数(<=0/空串=不更新对应列) */
+    AircraftPerf perf = {0};
+    perf.max_altitude    = jint(root, "max_altitude", 0);
+    perf.max_speed       = jint(root, "max_speed", 0);
+    perf.climb_rate      = jdbl(root, "climb_rate", 0);
+    perf.descent_rate    = jdbl(root, "descent_rate", 0);
+    perf.turn_rate       = jdbl(root, "turn_rate", 0);
+    perf.vtol_capable    = jbool(root, "vtol_capable", 0);
+    perf.vert_climb_rate = jdbl(root, "vert_climb_rate", 0);
+    perf.endurance_sec   = jint(root, "endurance_sec", 0);
+    perf.max_range_km    = jint(root, "max_range_km", 0);
+    perf.payload_kg      = jdbl(root, "payload_kg", 0);
+    const char *env_str = jstr(root, "perf_envelope");
+    if (env_str) snprintf(perf.perf_envelope, sizeof(perf.perf_envelope), "%s", env_str);
+
     int rc = db_aircraft_update(id, jstr(root, "callsign"),
                                 jstr(root, "aircraft_type"), jstr(root, "aircraft_category"),
-                                jstr(root, "registration"),
-                                jint(root, "max_altitude", 0), jint(root, "max_speed", 0));
+                                jstr(root, "registration"), &perf);
     cJSON_Delete(root);
     if (rc != 0) return err_response(500, 500, "更新失败", out_status);
     return ok_response(out_status, NULL);
@@ -426,6 +472,9 @@ static struct MHD_Response *h_plan_create(ConnState *st, struct MHD_Connection *
     int flight_spd  = jint(root, "flight_speed", 200);
     const char *st_ = jstr(root, "start_time");
     const char *dir = jstr(root, "direction");   /* forward/reverse，缺省 forward */
+    /* 悬停参数(旋翼类计划级触发) */
+    int hover_idx = jint(root, "hover_point_idx", -1);
+    int hover_dur = jint(root, "hover_duration", 0);
     if (!name || !st_ || aircraft_id <= 0) {
         cJSON_Delete(root);
         return err_response(400, 400, "name/aircraft_id/start_time 不能为空", out_status);
@@ -434,8 +483,21 @@ static struct MHD_Response *h_plan_create(ConnState *st, struct MHD_Connection *
         cJSON_Delete(root);
         return err_response(400, 400, "飞行高度和速度必须大于 0", out_status);
     }
+    /* 性能包线校验：取飞行器的 perf_envelope，校验速度/高度是否在包线范围内 */
+    char *env_json = db_aircraft_get_envelope(aircraft_id);
+    if (env_json && env_json[0]) {
+        char env_msg[256] = {0};
+        if (!validate_perf_envelope(env_json, (double)flight_alt, (double)flight_spd,
+                                    env_msg, sizeof(env_msg))) {
+            free(env_json);
+            cJSON_Delete(root);
+            return err_response(400, 400, env_msg, out_status);
+        }
+    }
+    free(env_json);
     int id = 0;
-    int rc = db_plan_create(name, aircraft_id, route_id, st_, flight_alt, flight_spd, dir, uid, &id);
+    int rc = db_plan_create(name, aircraft_id, route_id, st_, flight_alt, flight_spd, dir,
+                            hover_idx, hover_dur, uid, &id);
     cJSON_Delete(root);
     if (rc != 0) return err_response(500, 500, "创建失败", out_status);
     cJSON *data = cJSON_CreateObject();
@@ -653,13 +715,6 @@ static struct MHD_Response *h_alert_simulation(struct MHD_Connection *conn, int 
     cJSON *data = cJSON_Parse(s);
     free(s);
     return ok_response(out_status, data);
-}
-
-/* 取 JSON double 字段 */
-static double jdbl(cJSON *o, const char *key, double defv)
-{
-    cJSON *j = cJSON_GetObjectItem(o, key);
-    return (j && cJSON_IsNumber(j)) ? j->valuedouble : defv;
 }
 
 /* 仿真预演：创建空域告警(前端检测到入侵时调用) */
