@@ -1121,12 +1121,16 @@ static void request_completed(void *cls, struct MHD_Connection *conn,
 
 int http_server_start(int port)
 {
+    /* MHD_USE_INTERNAL_POLLING_THREAD + 线程池：避免单线程模式下慢请求
+     * (如 /api/sim/select 加载历史航迹、/api/sim/prescan 冲突预扫描)
+     * 阻塞 /api/sim/speed 等快速请求，导致倍数切换不生效 */
     g_daemon = MHD_start_daemon(
         MHD_USE_INTERNAL_POLLING_THREAD | MHD_USE_DEBUG,
         port, NULL, NULL,
         ahc, NULL,
         MHD_OPTION_NOTIFY_COMPLETED, request_completed, NULL,
         MHD_OPTION_CONNECTION_LIMIT, (unsigned int)100,
+        MHD_OPTION_THREAD_POOL_SIZE, (unsigned int)8,
         MHD_OPTION_END);
     if (!g_daemon) {
         fprintf(stderr, "[http] MHD_start_daemon 失败 port=%d\n", port);
