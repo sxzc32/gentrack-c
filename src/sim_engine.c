@@ -330,6 +330,27 @@ static int sim_build_plan_ctx(int plan_id, const char *start_time_override,
         }
     }
 
+    /* 回放数据完整性检查：若最后一次飞行段末点距航线终点 > 1km，
+     * 说明航迹被提前停止(用户手动停止/异常中断/从中间航点重启)，
+     * 回放数据的 bar_duration_sec 会短于完整航线飞行时间，导致
+     * 时间轴提前结束、飞行器在航路中途消失。此时改用投影模式，
+     * 确保时间轴覆盖完整航线。 */
+    if (ctx->mode == 1 && hist_n > 1 && ctx->n_wp > 1) {
+        SimPoint *last_pt = &ctx->history[hist_n - 1];
+        double dist_to_end = gc_distance(last_pt->lat, last_pt->lon,
+                                          ctx->wps[ctx->n_wp - 1].lat,
+                                          ctx->wps[ctx->n_wp - 1].lon);
+        if (dist_to_end > 1000.0) {
+            printf("[sim] plan %d 回放数据不完整(末点距航线终点%.0fm)，改用投影模式\n",
+                   plan_id, dist_to_end);
+            ctx->mode = 0;
+            free(ctx->history);
+            ctx->history = NULL;
+            ctx->history_len = 0;
+            hist_n = 0;
+        }
+    }
+
     /* 预计算投影模式时段(VTOL 起飞/降落 + 巡航 + 悬停) */
     double flight_alt = d.flight_altitude > 0 ? (double)d.flight_altitude : 3000.0;
     double spd = d.flight_speed > 0 ? (double)d.flight_speed : 200.0;
