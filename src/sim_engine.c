@@ -58,16 +58,6 @@ static double now_sec(void)
     return (double)tv.tv_sec + (double)tv.tv_usec / 1000000.0;
 }
 
-/* 当天 0 点的 epoch 秒 */
-static time_t today_midnight_epoch(void)
-{
-    time_t t = time(NULL);
-    struct tm tmv;
-    localtime_r(&t, &tmv);
-    tmv.tm_hour = 0; tmv.tm_min = 0; tmv.tm_sec = 0;
-    return mktime(&tmv);
-}
-
 /* "YYYY-MM-DD HH:MM:SS" → epoch 秒(本地时区)，失败返回 -1 */
 static time_t parse_datetime(const char *s)
 {
@@ -191,10 +181,15 @@ static int parse_history_json(const char *json, SimPoint **out_arr)
     return cnt;
 }
 
-/* 取当天 0 点起的秒数(可超出 [0,86400]，由调用方规范化) */
+/* 取该 epoch 时刻在一天内的秒数(0~86399，本地时区)。
+ * 用 localtime 的时分秒而非 epoch-today_midnight：历史航迹常在昨天/前天，
+ * 减今天0点会得负数被规范化为0，导致所有 bar 堆在 0 点、看不出开始时刻差异。 */
 static double sec_of_day(double epoch_sec)
 {
-    return epoch_sec - (double)today_midnight_epoch();
+    time_t t = (time_t)epoch_sec;
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    return (double)(tmv.tm_hour * 3600 + tmv.tm_min * 60 + tmv.tm_sec);
 }
 
 /* 构建单个计划的上下文。返回 0=成功，-1=失败。
