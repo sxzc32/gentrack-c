@@ -735,6 +735,17 @@ void sim_session_play(int user_id, int speed)
     if (speed > 0) s->speed = speed;
     /* 到达终点时按播放：从头开始 */
     if (s->virtual_time >= SIM_DAY_S) s->virtual_time = 0;
+    /* 若当前时刻早于所有计划起点，跳到最早起点，避免播放后长时间无飞机。
+     * bar_start_sec 由 sec_of_day 算出(如02:54=10490s)，vt 从0推进到起点
+     * 期间 sim_compute_position 的 p<0 返回无位置，用户感觉"播放没反应"。 */
+    if (s->n_plans > 0) {
+        double min_start = SIM_DAY_S;
+        for (int i = 0; i < s->n_plans; i++)
+            if (s->plans[i].bar_start_sec < min_start)
+                min_start = s->plans[i].bar_start_sec;
+        if (s->virtual_time < min_start)
+            s->virtual_time = min_start;
+    }
     s->last_real_ts = now_sec();
     s->last_active = time(NULL);
     pthread_mutex_unlock(&s->mtx);
