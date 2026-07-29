@@ -909,6 +909,69 @@ static struct MHD_Response *h_sim_clear(struct MHD_Connection *conn, int *out_st
     return ok_response(out_status, NULL);
 }
 
+/* POST /api/sim/dispatch {plan_id:int, cmd:string, speed?:number, alt?:number, hold_sec?:number, wp_idx?:number}
+ * cmd: "speed"|"alt"|"hold"|"direct_wp"|"terminate"|"cancel" */
+static struct MHD_Response *h_sim_dispatch(ConnState *st, struct MHD_Connection *conn, int *out_status)
+{
+    struct MHD_Response *resp = NULL;
+    int uid = require_auth(conn, &resp, out_status);
+    if (uid == 0) return resp;
+    cJSON *root = parse_json_body(st, &resp, out_status);
+    if (!root) return resp;
+
+    int plan_id = jint(root, "plan_id", 0);
+    const char *cmd_str = jstr(root, "cmd");
+    double speed_kmh = jdbl(root, "speed", 0);
+    double alt_m     = jdbl(root, "alt", 0);
+    double hold_sec  = jdbl(root, "hold_sec", 0);
+    int wp_idx       = jint(root, "wp_idx", -1);
+
+    if (plan_id <= 0 || !cmd_str || !cmd_str[0]) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "plan_id 和 cmd 不能为空", out_status);
+    }
+
+    int cmd = -1;
+    if      (strcmp(cmd_str, "speed")     == 0) cmd = SIM_DISP_SPEED;
+    else if (strcmp(cmd_str, "alt")       == 0) cmd = SIM_DISP_ALT;
+    else if (strcmp(cmd_str, "hold")      == 0) cmd = SIM_DISP_HOLD;
+    else if (strcmp(cmd_str, "direct_wp") == 0) cmd = SIM_DISP_DIRECT_TO_WP;
+    else if (strcmp(cmd_str, "terminate") == 0) cmd = SIM_DISP_TERMINATE;
+    else if (strcmp(cmd_str, "cancel")    == 0) cmd = SIM_DISP_CANCEL;
+
+    if (cmd < 0) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "无效的调度指令", out_status);
+    }
+
+    /* 参数校验 */
+    if (cmd == SIM_DISP_SPEED && (speed_kmh < 50 || speed_kmh > 2000)) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "速度范围 50~2000 km/h", out_status);
+    }
+    if (cmd == SIM_DISP_ALT && (alt_m < 100 || alt_m > 20000)) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "高度范围 100~20000 m", out_status);
+    }
+    if (cmd == SIM_DISP_HOLD && hold_sec <= 0) {
+        hold_sec = 60;  /* 默认60秒 */
+    }
+    if (cmd == SIM_DISP_DIRECT_TO_WP && wp_idx < 0) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "请指定目标航点 wp_idx", out_status);
+    }
+
+    int rc = sim_session_dispatch(uid, plan_id, cmd, speed_kmh, alt_m, hold_sec, wp_idx);
+    cJSON_Delete(root);
+
+    if (rc == -1) return err_response(404, 404, "仿真会话不存在，请先选择计划", out_status);
+    if (rc == -2) return err_response(404, 404, "该计划不在当前仿真会话中", out_status);
+    if (rc == -3) return err_response(400, 400, "参数错误或当前时刻无法执行该指令", out_status);
+    if (rc != 0)  return err_response(500, 500, "调度失败", out_status);
+
+    return ok_response(out_status, NULL);
+}
+
 /* GET /api/sim/state → 主轮询端点 */
 static struct MHD_Response *h_sim_state(struct MHD_Connection *conn, int *out_status)
 {
@@ -1110,6 +1173,8 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
         return h_sim_prescan(conn, out_status);
     if (strcmp(url, "/api/sim/clear") == 0 && strcasecmp(method, "POST") == 0)
         return h_sim_clear(conn, out_status);
+    if (strcmp(url, "/api/sim/dispatch") == 0 && strcasecmp(method, "POST") == 0)
+        return h_sim_dispatch(st, conn, out_status);
     if (strcmp(url, "/api/sim/state") == 0 && strcasecmp(method, "GET") == 0)
         return h_sim_state(conn, out_status);
 

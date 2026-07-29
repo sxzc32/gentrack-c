@@ -109,9 +109,13 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
     double dt = vtime - ctx->bar_start_sec;
     if (dt < 0 || dt > ctx->bar_duration_sec) return 0;
 
+    /* 终止：飞机不再显示 */
+    if (ctx->disp_terminated) return 0;
+
     if (ctx->mode == 1 && ctx->history_len > 1) {
         /* replay：浮点索引在历史点间大圆插值，alt/vel/heading 线性插值。
-         * 历史点已含 VTOL/悬停(由 track_generator 生成)，无需分阶段处理。 */
+         * 历史点已含 VTOL/悬停(由 track_generator 生成)，无需分阶段处理。
+         * 调度对 replay 模式不生效(历史数据不可改)。 */
         double p = dt / ctx->bar_duration_sec;
         int N = ctx->history_len;
         double fIdx = p * (N - 1);
@@ -132,9 +136,13 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
         return 1;
     }
 
-    /* === projection 模式：分阶段计算位置 === */
+    /* === projection 模式：分阶段计算位置 + 实时调度 === */
     double flight_alt = ctx->flight_altitude > 0 ? (double)ctx->flight_altitude : 3000.0;
     double spd_ms     = ctx->flight_speed > 0 ? (double)ctx->flight_speed : 200.0;
+
+    /* 调度：速度/高度覆盖 */
+    if (ctx->disp_speed_kmh > 0)  spd_ms = ctx->disp_speed_kmh;  /* 内部存储已为 m/s */
+    if (ctx->disp_alt_m > 0)      flight_alt = ctx->disp_alt_m;
 
     /* 阶段1：VTOL 垂直起飞(在 wps[0] 原地爬升) */
     if (ctx->vtol_capable && ctx->vtol_takeoff_sec > 0 && dt < ctx->vtol_takeoff_sec) {
@@ -160,8 +168,76 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
         return 1;
     }
 
-    /* 阶段2+3：巡航段(逐段插值) + 悬停 */
+    /* 阶段2+3：巡航段(逐段插值) + 悬停 + 调度等待 + 直飞 */
     double cruise_elapsed = dt - ctx->vtol_takeoff_sec;
+
+    /* --- 调度：HOLD 等待 --- */
+    if (ctx->disp_hold_sec > 0 && ctx->disp_hold_vt > 0) {
+        double hold_start_dt = ctx->disp_hold_vt - ctx->bar_start_sec - ctx->vtol_takeoff_sec;
+        double hold_end_dt   = hold_start_dt + ctx->disp_hold_sec;
+        if (cruise_elapsed >= hold_start_dt && cruise_elapsed < hold_end_dt) {
+            /* 在等待点停留 */
+            out->lat = ctx->disp_hold_lat;
+            out->lon = ctx->disp_hold_lon;
+            out->alt = flight_alt;
+            out->vel = 0;
+            out->heading = 0;
+            out->ts = vtime;
+            return 1;
+        }
+        if (cruise_elapsed >= hold_end_dt) {
+            /* 等待已结束：扣除等待时间 */
+            cruise_elapsed -= ctx->disp_hold_sec;
+        }
+    }
+
+    /* --- 调度：DIRECT_TO_WP 直飞 --- */
+    if (ctx->disp_direct_wp >= 0 && ctx->disp_direct_vt > 0 && ctx->disp_direct_wp < ctx->n_wp) {
+        double direct_start_dt = ctx->disp_direct_vt - ctx->bar_start_sec - ctx->vtol_takeoff_sec;
+        if (cruise_elapsed >= direct_start_dt) {
+            double direct_elapsed = cruise_elapsed - direct_start_dt;
+            double direct_flown   = direct_elapsed * spd_ms;
+            double tgt_lat = ctx->wps[ctx->disp_direct_wp].lat;
+            double tgt_lon = ctx->wps[ctx->disp_direct_wp].lon;
+            if (direct_flown < ctx->disp_direct_total) {
+                /* 直飞中：在起点和目标航点间大圆插值 */
+                double f = ctx->disp_direct_total > 0 ? direct_flown / ctx->disp_direct_total : 1.0;
+                if (f > 1.0) f = 1.0;
+                double olat, olon;
+                gc_interpolate(ctx->disp_direct_from_lat, ctx->disp_direct_from_lon,
+                               tgt_lat, tgt_lon, f, &olat, &olon);
+                out->lat = olat;
+                out->lon = olon;
+                out->alt = flight_alt;
+                out->vel = spd_ms;
+                out->heading = bearing(ctx->disp_direct_from_lat, ctx->disp_direct_from_lon,
+                                       tgt_lat, tgt_lon);
+                out->ts = vtime;
+                return 1;
+            } else {
+                /* 直飞完成：接续到目标航点的累计距离，继续沿航线飞行 */
+                double direct_time = ctx->disp_direct_total / spd_ms;
+                double after_elapsed = direct_elapsed - direct_time;
+                double dist = ctx->disp_direct_route_d + after_elapsed * spd_ms;
+                RouteProj rp;
+                if (!project_along_route(ctx->wps, ctx->n_wp, dist, &rp)) return 0;
+                out->lat = rp.lat;
+                out->lon = rp.lon;
+                out->heading = rp.heading;
+                AltProfileParams alt_params = {
+                    ctx->climb_rate, ctx->descent_rate, ctx->vtol_capable
+                };
+                double vrate = 0;
+                out->alt = compute_alt_profile(dist, ctx->route_len,
+                                                flight_alt, spd_ms, &vrate, &alt_params);
+                out->vel = spd_ms;
+                out->ts = vtime;
+                return 1;
+            }
+        }
+    }
+
+    /* --- 普通巡航段 + 计划级悬停 --- */
     double dist;
 
     if (ctx->hover_sec > 0 && ctx->hover_point_idx > 0 &&
@@ -266,6 +342,17 @@ static int sim_build_plan_ctx(int plan_id, const char *start_time_override,
     const char *hex = SIM_TRACK_COLORS[color_idx % SIM_COLOR_N];
     snprintf(ctx->color_hex, sizeof(ctx->color_hex), "%s", hex);
     ctx->hover_point_idx = -1;  /* 默认不悬停 */
+    /* 实时调度字段初始化(memset 已置0，显式设置 disp_direct_wp=-1) */
+    ctx->disp_direct_wp = -1;
+    ctx->disp_terminated = 0;
+    ctx->disp_speed_kmh = 0;
+    ctx->disp_alt_m = 0;
+    ctx->disp_hold_vt = 0;
+    ctx->disp_hold_sec = 0;
+    ctx->disp_direct_vt = 0;
+    ctx->disp_direct_total = 0;
+    ctx->disp_direct_route_d = 0;
+    ctx->disp_note[0] = '\0';
 
     /* 一次性 JOIN 取出全部字段(含性能+悬停参数) */
     PlanDetail d = {0};
@@ -961,6 +1048,141 @@ void sim_session_clear(int user_id)
     printf("[sim] user=%d 会话已销毁\n", user_id);
 }
 
+/* 计算从航线起点到 wp_idx 航点的累计距离(米) */
+static double route_dist_to_wp(const Waypoint *wps, int n_wp, int wp_idx)
+{
+    if (wp_idx <= 0 || wp_idx >= n_wp) return 0;
+    double d = 0;
+    for (int i = 0; i < wp_idx && i < n_wp - 1; i++) {
+        d += gc_distance(wps[i].lat, wps[i].lon, wps[i+1].lat, wps[i+1].lon);
+    }
+    return d;
+}
+
+int sim_session_dispatch(int user_id, int plan_id, int cmd,
+                         double speed_kmh, double alt_m,
+                         double hold_sec, int wp_idx)
+{
+    pthread_mutex_lock(&g_sessions_mtx);
+    int idx = session_find(user_id);
+    pthread_mutex_unlock(&g_sessions_mtx);
+    if (idx < 0) return -1;
+    SimSession *s = &g_sessions[idx];
+
+    pthread_mutex_lock(&s->mtx);
+    /* 查找计划 */
+    int pidx = -1;
+    for (int i = 0; i < s->n_plans; i++) {
+        if (s->plans[i].plan_id == plan_id) { pidx = i; break; }
+    }
+    if (pidx < 0) {
+        pthread_mutex_unlock(&s->mtx);
+        return -2;
+    }
+    SimPlanCtx *p = &s->plans[pidx];
+    double vt = s->virtual_time;
+
+    /* 先清除所有事件型调度状态(HOLD/DIRECT)，新指令覆盖 */
+    p->disp_hold_vt = 0;
+    p->disp_hold_sec = 0;
+    p->disp_direct_vt = 0;
+    p->disp_direct_wp = -1;
+    p->disp_note[0] = '\0';
+
+    switch (cmd) {
+    case SIM_DISP_CANCEL:
+        /* 取消所有调度，恢复原计划 */
+        p->disp_terminated = 0;
+        p->disp_speed_kmh = 0;
+        p->disp_alt_m = 0;
+        snprintf(p->disp_note, sizeof(p->disp_note), "已取消调度");
+        printf("[sim] user=%d plan=%d 调度取消\n", user_id, plan_id);
+        break;
+
+    case SIM_DISP_SPEED:
+        if (speed_kmh <= 0) {
+            pthread_mutex_unlock(&s->mtx);
+            return -3;
+        }
+        p->disp_speed_kmh = speed_kmh / 3.6;  /* km/h -> m/s */
+        snprintf(p->disp_note, sizeof(p->disp_note), "调速至 %.0f km/h", speed_kmh);
+        printf("[sim] user=%d plan=%d 调速 %.0f km/h\n", user_id, plan_id, speed_kmh);
+        break;
+
+    case SIM_DISP_ALT:
+        if (alt_m <= 0) {
+            pthread_mutex_unlock(&s->mtx);
+            return -3;
+        }
+        p->disp_alt_m = alt_m;
+        snprintf(p->disp_note, sizeof(p->disp_note), "调高度至 %.0f m", alt_m);
+        printf("[sim] user=%d plan=%d 调高度 %.0f m\n", user_id, plan_id, alt_m);
+        break;
+
+    case SIM_DISP_HOLD:
+        if (hold_sec <= 0) hold_sec = 60;
+        /* 计算当前位置作为等待点 */
+        {
+            SimPoint cur;
+            if (sim_compute_position(p, vt, &cur)) {
+                p->disp_hold_vt = vt;
+                p->disp_hold_sec = hold_sec;
+                p->disp_hold_lat = cur.lat;
+                p->disp_hold_lon = cur.lon;
+                snprintf(p->disp_note, sizeof(p->disp_note), "原地等待 %.0f 秒", hold_sec);
+                printf("[sim] user=%d plan=%d 原地等待 %.0fs @(%.4f,%.4f)\n",
+                       user_id, plan_id, hold_sec, cur.lat, cur.lon);
+            } else {
+                pthread_mutex_unlock(&s->mtx);
+                return -3;  /* 当前无位置(还没起飞或已结束) */
+            }
+        }
+        break;
+
+    case SIM_DISP_DIRECT_TO_WP:
+        if (wp_idx < 0 || wp_idx >= p->n_wp) {
+            pthread_mutex_unlock(&s->mtx);
+            return -3;
+        }
+        /* 计算当前位置作为直飞起点 */
+        {
+            SimPoint cur;
+            if (sim_compute_position(p, vt, &cur)) {
+                p->disp_direct_vt = vt;
+                p->disp_direct_wp = wp_idx;
+                p->disp_direct_from_lat = cur.lat;
+                p->disp_direct_from_lon = cur.lon;
+                p->disp_direct_total = gc_distance(cur.lat, cur.lon,
+                                                   p->wps[wp_idx].lat, p->wps[wp_idx].lon);
+                p->disp_direct_route_d = route_dist_to_wp(p->wps, p->n_wp, wp_idx);
+                snprintf(p->disp_note, sizeof(p->disp_note), "直飞航点 %d", wp_idx);
+                printf("[sim] user=%d plan=%d 直飞航点 %d(%.0fm)\n",
+                       user_id, plan_id, wp_idx, p->disp_direct_total);
+            } else {
+                pthread_mutex_unlock(&s->mtx);
+                return -3;
+            }
+        }
+        break;
+
+    case SIM_DISP_TERMINATE:
+        p->disp_terminated = 1;
+        p->disp_speed_kmh = 0;
+        p->disp_alt_m = 0;
+        snprintf(p->disp_note, sizeof(p->disp_note), "已终止");
+        printf("[sim] user=%d plan=%d 终止飞行\n", user_id, plan_id);
+        break;
+
+    default:
+        pthread_mutex_unlock(&s->mtx);
+        return -3;
+    }
+
+    s->last_active = time(NULL);
+    pthread_mutex_unlock(&s->mtx);
+    return 0;
+}
+
 char *sim_session_prescan(int user_id)
 {
     pthread_mutex_lock(&g_sessions_mtx);
@@ -1084,6 +1306,23 @@ char *sim_session_state(int user_id)
             cJSON_AddItemToArray(pts, p);
         }
         cJSON_AddItemToObject(o, "points", pts);
+        /* 调度状态 */
+        cJSON *disp = cJSON_CreateObject();
+        cJSON_AddBoolToObject(disp, "terminated", plans_snap[i].disp_terminated ? 1 : 0);
+        cJSON_AddNumberToObject(disp, "speed_kmh", plans_snap[i].disp_speed_kmh > 0
+                              ? plans_snap[i].disp_speed_kmh * 3.6 : 0);
+        cJSON_AddNumberToObject(disp, "alt_m", plans_snap[i].disp_alt_m);
+        cJSON_AddNumberToObject(disp, "hold_sec", plans_snap[i].disp_hold_sec);
+        cJSON_AddNumberToObject(disp, "hold_remain", 0);
+        if (plans_snap[i].disp_hold_sec > 0 && plans_snap[i].disp_hold_vt > 0) {
+            double remain = plans_snap[i].disp_hold_vt + plans_snap[i].disp_hold_sec - vt;
+            if (remain < 0) remain = 0;
+            cJSON_AddNumberToObject(disp, "hold_remain", remain);
+        }
+        cJSON_AddNumberToObject(disp, "direct_wp", plans_snap[i].disp_direct_wp);
+        cJSON_AddStringToObject(disp, "note", plans_snap[i].disp_note[0]
+                              ? plans_snap[i].disp_note : "");
+        cJSON_AddItemToObject(o, "dispatch", disp);
         cJSON_AddItemToArray(tracks, o);
     }
 

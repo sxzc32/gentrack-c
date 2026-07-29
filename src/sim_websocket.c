@@ -169,7 +169,7 @@ static struct lws_protocols g_protocols[] = {
         NULL,                     /* user 指针 */
         0                         /* tx 包大小(0=用默认) */
     },
-    LWS_PROTOCOL_LIST_TERM        /* 结束标记 */
+    { NULL, NULL, 0, 0 }          /* 结束标记(兼容 lws 3.x/4.x) */
 };
 
 /* ---------- 服务线程 ---------- */

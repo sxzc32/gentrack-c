@@ -44,6 +44,17 @@ typedef struct {
     double lat, lon, alt, vel, heading, ts;
 } SimPoint;
 
+/* 实时调度指令类型(用户在仿真播放中实时下达的ATC指令) */
+enum {
+    SIM_DISP_NONE = 0,       /* 无调度 */
+    SIM_DISP_SPEED,          /* 设置巡航速度(km/h) */
+    SIM_DISP_ALT,            /* 设置巡航高度(m) */
+    SIM_DISP_HOLD,           /* 原地等待N秒 */
+    SIM_DISP_DIRECT_TO_WP,   /* 直飞指定航点(跳过中间航点) */
+    SIM_DISP_TERMINATE,      /* 终止飞行 */
+    SIM_DISP_CANCEL          /* 取消所有调度，恢复原计划 */
+};
+
 /* 单个计划的上下文(buildContext 的 C 版本) */
 typedef struct {
     int    plan_id;
@@ -80,6 +91,23 @@ typedef struct {
     double cruise_sec;           /* 巡航时长 = route_len / speed */
     double hover_sec;            /* 悬停时长(秒), 无悬停=0 */
     double hover_dist;           /* 起点到悬停航点累计距离(米) */
+    /* === 实时调度状态(播放中由用户ATC指令动态修改，基于时刻的纯函数设计) === */
+    int    disp_terminated;      /* 1=已终止(提前结束飞行) */
+    double disp_speed_kmh;       /* SET_SPEED: 目标速度(km/h), 0=使用计划值 */
+    double disp_alt_m;           /* SET_ALT: 目标高度(m), 0=使用计划值 */
+    /* HOLD: 在指定时刻起于固定点等待N秒 */
+    double disp_hold_vt;         /* 等待起始虚拟时刻(当天秒), 0=无 */
+    double disp_hold_sec;        /* 等待时长(秒) */
+    double disp_hold_lat;        /* 等待位置 */
+    double disp_hold_lon;
+    /* DIRECT_TO_WP: 从某时刻起从当前位置直飞目标航点 */
+    double disp_direct_vt;       /* 直飞起始虚拟时刻, 0=无 */
+    int    disp_direct_wp;       /* 目标航点索引(0-based), -1=无 */
+    double disp_direct_from_lat; /* 直飞起点(调度时的位置) */
+    double disp_direct_from_lon;
+    double disp_direct_total;    /* 直飞总距离(米) */
+    double disp_direct_route_d;  /* 目标航点在原航线上的累计距离(米), 接续飞行用 */
+    char   disp_note[64];        /* 调度备注(推送前端显示) */
 } SimPlanCtx;
 
 /* 冲突段(scanPair 的 C 版本) */
@@ -156,5 +184,18 @@ char *sim_session_prescan(int user_id);
  * 包含 virtual_time/playing/speed/display_tracks/plan_bars/conflicts/alert_plan_ids。
  * 失败返回 NULL。 */
 char *sim_session_state(int user_id);
+
+/* ---------- 实时调度 API ---------- */
+/* 对指定计划下达调度指令(由 HTTP handler 解析 JSON 后调用)。
+ * cmd: SIM_DISP_*
+ * 可选参数：
+ *   speed_kmh   - SIM_DISP_SPEED 用(km/h)
+ *   alt_m       - SIM_DISP_ALT 用(米)
+ *   hold_sec    - SIM_DISP_HOLD 用(秒)
+ *   wp_idx      - SIM_DISP_DIRECT_TO_WP 用(航点0-based索引)
+ * 返回: 0=成功, -1=用户会话不存在, -2=plan_id 不在会话中, -3=参数错误 */
+int sim_session_dispatch(int user_id, int plan_id, int cmd,
+                         double speed_kmh, double alt_m,
+                         double hold_sec, int wp_idx);
 
 #endif /* GENTRACK_SIM_ENGINE_H */
