@@ -112,10 +112,32 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
     /* 终止：飞机不再显示 */
     if (ctx->disp_terminated) return 0;
 
+    /* HEADING dispatch: 优先级最高，replay/projection 模式均生效。
+     * 从调度时刻的当前位置起按指定航向直线飞行，偏离航线/历史航迹。
+     * 必须在 replay 检查之前，否则有历史数据的计划会跳过航向调度。 */
+    if (ctx->disp_heading_vt > 0 && vtime >= ctx->disp_heading_vt) {
+        double h_spd = ctx->flight_speed > 0 ? (double)ctx->flight_speed : 200.0;
+        if (ctx->disp_speed_kmh > 0) h_spd = ctx->disp_speed_kmh;
+        double h_alt = ctx->flight_altitude > 0 ? (double)ctx->flight_altitude : 3000.0;
+        if (ctx->disp_alt_m > 0) h_alt = ctx->disp_alt_m;
+        double heading_elapsed = vtime - ctx->disp_heading_vt;
+        double dist_flown = heading_elapsed * h_spd;
+        double dest_lat, dest_lon;
+        destination_point(ctx->disp_heading_from_lat, ctx->disp_heading_from_lon,
+                          ctx->disp_heading_val, dist_flown, &dest_lat, &dest_lon);
+        out->lat = dest_lat;
+        out->lon = dest_lon;
+        out->alt = h_alt;
+        out->vel = h_spd;
+        out->heading = ctx->disp_heading_val;
+        out->ts = vtime;
+        return 1;
+    }
+
     if (ctx->mode == 1 && ctx->history_len > 1) {
         /* replay：浮点索引在历史点间大圆插值，alt/vel/heading 线性插值。
          * 历史点已含 VTOL/悬停(由 track_generator 生成)，无需分阶段处理。
-         * 调度对 replay 模式不生效(历史数据不可改)。 */
+         * HEADING dispatch 已在上方提前处理(优先于 replay)。 */
         double p = dt / ctx->bar_duration_sec;
         int N = ctx->history_len;
         double fIdx = p * (N - 1);
@@ -189,22 +211,6 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
             /* 等待已结束：扣除等待时间 */
             cruise_elapsed -= ctx->disp_hold_sec;
         }
-    }
-
-    /* --- 调度：HEADING 按指定航向飞行(偏离航线) --- */
-    if (ctx->disp_heading_vt > 0 && vtime >= ctx->disp_heading_vt) {
-        double heading_elapsed = vtime - ctx->disp_heading_vt;
-        double dist_flown = heading_elapsed * spd_ms;
-        double dest_lat, dest_lon;
-        destination_point(ctx->disp_heading_from_lat, ctx->disp_heading_from_lon,
-                          ctx->disp_heading_val, dist_flown, &dest_lat, &dest_lon);
-        out->lat = dest_lat;
-        out->lon = dest_lon;
-        out->alt = flight_alt;
-        out->vel = spd_ms;
-        out->heading = ctx->disp_heading_val;
-        out->ts = vtime;
-        return 1;
     }
 
     /* --- 调度：DIRECT_TO_WP 直飞 --- */
