@@ -81,6 +81,21 @@ double bearing(double lat1, double lon1, double lat2, double lon2)
     return geo_rad2deg(fmod(b + 2*M_PI, 2*M_PI));
 }
 
+/* 从起点按指定航向飞行 distance 米的终点坐标(大圆公式) */
+void destination_point(double lat, double lon, double bearing_deg,
+                       double distance_m, double *out_lat, double *out_lon)
+{
+    double phi1 = geo_deg2rad(lat);
+    double lam1 = geo_deg2rad(lon);
+    double theta = geo_deg2rad(bearing_deg);
+    double delta = distance_m / GEO_R_EARTH;   /* 角距离 */
+    double phi2 = asin(sin(phi1) * cos(delta) + cos(phi1) * sin(delta) * cos(theta));
+    double lam2 = lam1 + atan2(sin(theta) * sin(delta) * cos(phi1),
+                               cos(delta) - sin(phi1) * sin(phi2));
+    *out_lat = geo_rad2deg(phi2);
+    *out_lon = geo_rad2deg(lam2);
+}
+
 /* === 仿真专用（移植自前端 geo.js:53-92） === */
 
 /* 累加大圆距离(米) */

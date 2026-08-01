@@ -192,6 +192,22 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
         }
     }
 
+    /* --- 调度：HEADING 按指定航向飞行(偏离航线) --- */
+    if (ctx->disp_heading_vt > 0 && vtime >= ctx->disp_heading_vt) {
+        double heading_elapsed = vtime - ctx->disp_heading_vt;
+        double dist_flown = heading_elapsed * spd_ms;
+        double dest_lat, dest_lon;
+        destination_point(ctx->disp_heading_from_lat, ctx->disp_heading_from_lon,
+                          ctx->disp_heading_val, dist_flown, &dest_lat, &dest_lon);
+        out->lat = dest_lat;
+        out->lon = dest_lon;
+        out->alt = flight_alt;
+        out->vel = spd_ms;
+        out->heading = ctx->disp_heading_val;
+        out->ts = vtime;
+        return 1;
+    }
+
     /* --- 调度：DIRECT_TO_WP 直飞 --- */
     if (ctx->disp_direct_wp >= 0 && ctx->disp_direct_vt > 0 && ctx->disp_direct_wp < ctx->n_wp) {
         double direct_start_dt = ctx->disp_direct_vt - ctx->bar_start_sec - ctx->vtol_takeoff_sec;
@@ -347,6 +363,10 @@ static int sim_build_plan_ctx(int plan_id, const char *start_time_override,
     ctx->disp_direct_vt = 0;
     ctx->disp_direct_total = 0;
     ctx->disp_direct_route_d = 0;
+    ctx->disp_heading_vt = 0;
+    ctx->disp_heading_val = 0;
+    ctx->disp_heading_from_lat = 0;
+    ctx->disp_heading_from_lon = 0;
     ctx->disp_note[0] = '\0';
 
     /* 一次性 JOIN 取出全部字段(含性能+悬停参数) */
@@ -1057,7 +1077,7 @@ static double route_dist_to_wp(const Waypoint *wps, int n_wp, int wp_idx)
 
 int sim_session_dispatch(int user_id, int plan_id, int cmd,
                          double speed_kmh, double alt_m,
-                         double hold_sec, int wp_idx)
+                         double hold_sec, int wp_idx, double heading)
 {
     pthread_mutex_lock(&g_sessions_mtx);
     int idx = session_find(user_id);
@@ -1078,11 +1098,12 @@ int sim_session_dispatch(int user_id, int plan_id, int cmd,
     SimPlanCtx *p = &s->plans[pidx];
     double vt = s->virtual_time;
 
-    /* 先清除所有事件型调度状态(HOLD/DIRECT)，新指令覆盖 */
+    /* 先清除所有事件型调度状态(HOLD/DIRECT/HEADING)，新指令覆盖 */
     p->disp_hold_vt = 0;
     p->disp_hold_sec = 0;
     p->disp_direct_vt = 0;
     p->disp_direct_wp = -1;
+    p->disp_heading_vt = 0;
     p->disp_note[0] = '\0';
 
     switch (cmd) {
@@ -1167,6 +1188,29 @@ int sim_session_dispatch(int user_id, int plan_id, int cmd,
         p->disp_alt_m = 0;
         snprintf(p->disp_note, sizeof(p->disp_note), "已终止");
         printf("[sim] user=%d plan=%d 终止飞行\n", user_id, plan_id);
+        break;
+
+    case SIM_DISP_HEADING:
+        if (heading < 0 || heading > 359) {
+            pthread_mutex_unlock(&s->mtx);
+            return -3;
+        }
+        /* 计算当前位置作为航向飞行起点 */
+        {
+            SimPoint cur;
+            if (sim_compute_position(p, vt, &cur)) {
+                p->disp_heading_vt = vt;
+                p->disp_heading_val = heading;
+                p->disp_heading_from_lat = cur.lat;
+                p->disp_heading_from_lon = cur.lon;
+                snprintf(p->disp_note, sizeof(p->disp_note), "按航向 %.0f° 飞行", heading);
+                printf("[sim] user=%d plan=%d 按航向 %.0f° @(%.4f,%.4f)\n",
+                       user_id, plan_id, heading, cur.lat, cur.lon);
+            } else {
+                pthread_mutex_unlock(&s->mtx);
+                return -3;  /* 当前无位置(还没起飞或已结束) */
+            }
+        }
         break;
 
     default:

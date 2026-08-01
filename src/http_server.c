@@ -978,6 +978,7 @@ static struct MHD_Response *h_sim_dispatch(ConnState *st, struct MHD_Connection 
     double alt_m     = jdbl(root, "alt", 0);
     double hold_sec  = jdbl(root, "hold_sec", 0);
     int wp_idx       = jint(root, "wp_idx", -1);
+    double heading   = jdbl(root, "heading", -1);
 
     if (plan_id <= 0 || !cmd_str || !cmd_str[0]) {
         cJSON_Delete(root);
@@ -991,6 +992,7 @@ static struct MHD_Response *h_sim_dispatch(ConnState *st, struct MHD_Connection 
     else if (strcmp(cmd_str, "direct_wp") == 0) cmd = SIM_DISP_DIRECT_TO_WP;
     else if (strcmp(cmd_str, "terminate") == 0) cmd = SIM_DISP_TERMINATE;
     else if (strcmp(cmd_str, "cancel")    == 0) cmd = SIM_DISP_CANCEL;
+    else if (strcmp(cmd_str, "heading")   == 0) cmd = SIM_DISP_HEADING;
 
     if (cmd < 0) {
         cJSON_Delete(root);
@@ -1013,8 +1015,12 @@ static struct MHD_Response *h_sim_dispatch(ConnState *st, struct MHD_Connection 
         cJSON_Delete(root);
         return err_response(400, 400, "请指定目标航点 wp_idx", out_status);
     }
+    if (cmd == SIM_DISP_HEADING && (heading < 0 || heading > 359)) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "航向范围 0~359 度", out_status);
+    }
 
-    int rc = sim_session_dispatch(uid, plan_id, cmd, speed_kmh, alt_m, hold_sec, wp_idx);
+    int rc = sim_session_dispatch(uid, plan_id, cmd, speed_kmh, alt_m, hold_sec, wp_idx, heading);
     cJSON_Delete(root);
 
     if (rc == -1) return err_response(404, 404, "仿真会话不存在，请先选择计划", out_status);

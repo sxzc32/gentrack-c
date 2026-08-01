@@ -26,6 +26,10 @@ void gc_interpolate(double lat1, double lon1, double lat2, double lon2,
 /* 航向角(度,0=正北顺时针) p1->p2 */
 double bearing(double lat1, double lon1, double lat2, double lon2);
 
+/* 从起点按指定航向飞行 distance 米的终点坐标(大圆公式) */
+void destination_point(double lat, double lon, double bearing_deg,
+                       double distance_m, double *out_lat, double *out_lon);
+
 /* 解析 waypoints JSON 数组 [{lat,lon,alt},...]，返回解析数量 */
 int parse_waypoints(const char *json, Waypoint *wps, int max);
 

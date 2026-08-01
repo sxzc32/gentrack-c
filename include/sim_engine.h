@@ -52,7 +52,8 @@ enum {
     SIM_DISP_HOLD,           /* 原地等待N秒 */
     SIM_DISP_DIRECT_TO_WP,   /* 直飞指定航点(跳过中间航点) */
     SIM_DISP_TERMINATE,      /* 终止飞行 */
-    SIM_DISP_CANCEL          /* 取消所有调度，恢复原计划 */
+    SIM_DISP_CANCEL,         /* 取消所有调度，恢复原计划 */
+    SIM_DISP_HEADING         /* 按指定航向飞行(偏离航线) */
 };
 
 /* 单个计划的上下文(buildContext 的 C 版本) */
@@ -107,6 +108,11 @@ typedef struct {
     double disp_direct_from_lon;
     double disp_direct_total;    /* 直飞总距离(米) */
     double disp_direct_route_d;  /* 目标航点在原航线上的累计距离(米), 接续飞行用 */
+    /* HEADING: 从指定时刻起按指定航向飞行(偏离航线) */
+    double disp_heading_vt;      /* 航向调度起始虚拟时刻(当天秒), 0=无 */
+    double disp_heading_val;     /* 目标航向(度, 0-359) */
+    double disp_heading_from_lat;/* 调度时飞机位置(起点) */
+    double disp_heading_from_lon;
     char   disp_note[64];        /* 调度备注(推送前端显示) */
     int    heading;              /* 计划级自定义航向(-1=自动计算 bearing,0-359=自定义) */
 } SimPlanCtx;
@@ -194,9 +200,10 @@ char *sim_session_state(int user_id);
  *   alt_m       - SIM_DISP_ALT 用(米)
  *   hold_sec    - SIM_DISP_HOLD 用(秒)
  *   wp_idx      - SIM_DISP_DIRECT_TO_WP 用(航点0-based索引)
+ *   heading     - SIM_DISP_HEADING 用(度, 0-359)
  * 返回: 0=成功, -1=用户会话不存在, -2=plan_id 不在会话中, -3=参数错误 */
 int sim_session_dispatch(int user_id, int plan_id, int cmd,
                          double speed_kmh, double alt_m,
-                         double hold_sec, int wp_idx);
+                         double hold_sec, int wp_idx, double heading);
 
 #endif /* GENTRACK_SIM_ENGINE_H */
