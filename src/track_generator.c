@@ -43,7 +43,6 @@ typedef struct {
     /* 旋翼悬停(计划级触发) */
     int    hover_point_idx; /* 悬停航点序号(0-based，-1=不悬停) */
     int    hover_duration;  /* 悬停时长(秒) */
-    int    heading;         /* 自定义航向(-1=自动计算 bearing,0-359=自定义) */
 } TrackCtx;
 
 /* 发射一个 1Hz 采样点并执行 DB/MQTT/WS/告警 + 时间对齐 sleep。
@@ -169,7 +168,6 @@ static void *track_thread(void *arg)
             int steps = (int)(seg_time / interval_s);
             if (steps < 1) steps = 1;
             double hdg = bearing(a->lat, a->lon, b->lat, b->lon);
-            if (ctx->heading >= 0) hdg = (double)ctx->heading;  /* 自定义航向覆盖 */
             for (int s = 0; s <= steps; s++) {
                 double f = (double)s / steps;
                 double lat, lon;
@@ -275,7 +273,6 @@ int track_start(int flight_plan_id, char *err_msg, size_t err_msg_len)
     /* 悬停参数(-1=不悬停) */
     ctx->hover_point_idx = d.hover_point_idx;
     ctx->hover_duration  = d.hover_duration;
-    ctx->heading         = d.heading;   /* -1=自动,0-359=自定义 */
     ctx->n_wp = parse_waypoints(d.waypoints, ctx->wps, MAX_WAYPOINTS);
     if (ctx->n_wp == 0) {
         /* 无航线，用默认点（哈尔滨附近） */

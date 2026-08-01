@@ -132,7 +132,6 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
         out->alt = a->alt + (b->alt - a->alt) * f;
         out->vel = a->vel + (b->vel - a->vel) * f;
         out->heading = a->heading + (b->heading - a->heading) * f;
-        if (ctx->heading >= 0) out->heading = (double)ctx->heading;
         out->ts = vtime;
         return 1;
     }
@@ -229,7 +228,6 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
                 out->vel = spd_ms;
                 out->heading = bearing(ctx->disp_direct_from_lat, ctx->disp_direct_from_lon,
                                        tgt_lat, tgt_lon);
-                if (ctx->heading >= 0) out->heading = (double)ctx->heading;
                 out->ts = vtime;
                 return 1;
             } else {
@@ -242,7 +240,6 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
                 out->lat = rp.lat;
                 out->lon = rp.lon;
                 out->heading = rp.heading;
-                if (ctx->heading >= 0) out->heading = (double)ctx->heading;
                 out->alt = flight_alt;  /* 按计划高度飞行 */
                 out->vel = spd_ms;
                 out->ts = vtime;
@@ -269,7 +266,6 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
             out->vel = 0;
             out->heading = bearing(ctx->wps[hi-1].lat, ctx->wps[hi-1].lon,
                                    ctx->wps[hi].lat, ctx->wps[hi].lon);
-            if (ctx->heading >= 0) out->heading = (double)ctx->heading;
             out->ts = vtime;
             return 1;
         } else {
@@ -286,7 +282,6 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
     out->lat = rp.lat;
     out->lon = rp.lon;
     out->heading = rp.heading;
-    if (ctx->heading >= 0) out->heading = (double)ctx->heading;  /* 自定义航向覆盖 */
 
     /* 按计划高度飞行(恒高)，不使用梯形高度剖面 */
     out->alt = flight_alt;
@@ -390,7 +385,6 @@ static int sim_build_plan_ctx(int plan_id, const char *start_time_override,
     /* 悬停参数 */
     ctx->hover_point_idx  = d.hover_point_idx;
     ctx->hover_duration   = d.hover_duration;
-    ctx->heading          = d.heading;   /* -1=自动,0-359=自定义 */
 
     /* 解析航点 */
     ctx->n_wp = parse_waypoints(d.waypoints, ctx->wps, SIM_MAX_WAYPOINTS);

@@ -114,7 +114,6 @@ typedef struct {
     double disp_heading_from_lat;/* 调度时飞机位置(起点) */
     double disp_heading_from_lon;
     char   disp_note[64];        /* 调度备注(推送前端显示) */
-    int    heading;              /* 计划级自定义航向(-1=自动计算 bearing,0-359=自定义) */
 } SimPlanCtx;
 
 /* 冲突段(scanPair 的 C 版本) */
