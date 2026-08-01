@@ -137,11 +137,6 @@ static void *track_thread(void *arg)
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int point_idx = 0;
 
-    /* 高度剖面参数(固定翼用 climb_rate/descent_rate，VTOL 返回恒高) */
-    AltProfileParams alt_params = {
-        ctx->climb_rate, ctx->descent_rate, ctx->vtol_capable
-    };
-
     if (ctx->n_wp < 2) {
         /* 单点：原地生成一个点 */
         if (emit_track_point(ctx, ctx->wps[0].lat, ctx->wps[0].lon, flight_alt,
@@ -149,13 +144,6 @@ static void *track_thread(void *arg)
                              &last_lat, &last_lon, &last_alt))
             goto done;
     } else {
-        /* 预计算航线总长，用于高度剖面(爬升→巡航→下降) */
-        double total_dist = 0;
-        for (int i = 0; i < ctx->n_wp - 1; i++)
-            total_dist += gc_distance(ctx->wps[i].lat, ctx->wps[i].lon,
-                                       ctx->wps[i+1].lat, ctx->wps[i+1].lon);
-        double acc_dist = 0;  /* 累计已飞行距离(米) */
-
         /* === 阶段1：VTOL 垂直起飞(仅 vtol_capable，在 wps[0] 原地爬升) === */
         if (ctx->vtol_capable && flight_alt > 0) {
             double vr = ctx->vert_climb_rate > 0 ? ctx->vert_climb_rate : 5.0;
@@ -184,13 +172,9 @@ static void *track_thread(void *arg)
                 double f = (double)s / steps;
                 double lat, lon;
                 gc_interpolate(a->lat, a->lon, b->lat, b->lon, f, &lat, &lon);
-                /* 高度剖面：固定翼用 climb_rate/descent_rate，VTOL 恒高 */
-                double traveled = acc_dist + dist * f;
-                double vrate = 0;
-                double alt = compute_alt_profile(traveled, total_dist,
-                                                  flight_alt, speed_ms, &vrate, &alt_params);
-                if (emit_track_point(ctx, lat, lon, alt,
-                                     speed_ms, hdg, vrate, &point_idx, &t0, interval_s,
+                /* 按计划高度飞行(恒高)，不使用梯形高度剖面 */
+                if (emit_track_point(ctx, lat, lon, flight_alt,
+                                     speed_ms, hdg, 0.0, &point_idx, &t0, interval_s,
                                      &last_lat, &last_lon, &last_alt))
                     goto done;
             }
@@ -205,7 +189,6 @@ static void *track_thread(void *arg)
                         goto done;
                 }
             }
-            acc_dist += dist;  /* 累计本段距离，供下段高度剖面计算 */
         }
 
         /* === 阶段4：VTOL 垂直降落(仅 vtol_capable，在 wps[n-1] 原地下降) === */

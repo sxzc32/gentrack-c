@@ -224,12 +224,7 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
                 out->lat = rp.lat;
                 out->lon = rp.lon;
                 out->heading = rp.heading;
-                AltProfileParams alt_params = {
-                    ctx->climb_rate, ctx->descent_rate, ctx->vtol_capable
-                };
-                double vrate = 0;
-                out->alt = compute_alt_profile(dist, ctx->route_len,
-                                                flight_alt, spd_ms, &vrate, &alt_params);
+                out->alt = flight_alt;  /* 按计划高度飞行 */
                 out->vel = spd_ms;
                 out->ts = vtime;
                 return 1;
@@ -272,13 +267,8 @@ static int sim_compute_position(const SimPlanCtx *ctx, double vtime, SimPoint *o
     out->lon = rp.lon;
     out->heading = rp.heading;
 
-    /* 高度剖面：固定翼用 climb_rate/descent_rate(梯形)，VTOL 恒高 */
-    AltProfileParams alt_params = {
-        ctx->climb_rate, ctx->descent_rate, ctx->vtol_capable
-    };
-    double vrate = 0;
-    out->alt = compute_alt_profile(dist, ctx->route_len,
-                                    flight_alt, spd_ms, &vrate, &alt_params);
+    /* 按计划高度飞行(恒高)，不使用梯形高度剖面 */
+    out->alt = flight_alt;
     out->vel = spd_ms;
     out->ts = vtime;
     return 1;
