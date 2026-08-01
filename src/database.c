@@ -1092,7 +1092,7 @@ char *db_plan_list(int user_id)
                  "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
                  "to_char(p.end_time,'YYYY-MM-DD HH24:MI:SS'),p.status,"
                  "p.flight_altitude,p.flight_speed,p.direction,"
-                 "p.hover_point_idx,p.hover_duration "
+                 "p.hover_point_idx,p.hover_duration,p.heading "
                  "FROM flight_plans p WHERE p.user_id=%d ORDER BY p.id DESC", user_id);
     } else {
         snprintf(sql, sizeof(sql),
@@ -1100,7 +1100,7 @@ char *db_plan_list(int user_id)
                  "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
                  "to_char(p.end_time,'YYYY-MM-DD HH24:MI:SS'),p.status,"
                  "p.flight_altitude,p.flight_speed,p.direction,"
-                 "p.hover_point_idx,p.hover_duration "
+                 "p.hover_point_idx,p.hover_duration,p.heading "
                  "FROM flight_plans p ORDER BY p.id DESC");
     }
     DB_LOCK();
@@ -1116,15 +1116,16 @@ char *db_plan_list(int user_id)
             const char *dir = PQgetisnull(r,i,9) ? "forward" : PQgetvalue(r,i,9);
             /* hover_point_idx: NULL → -1(不悬停) */
             const char *hidx = PQgetisnull(r,i,10) ? "-1" : PQgetvalue(r,i,10);
+            const char *hdg = PQgetisnull(r,i,12) ? "null" : PQgetvalue(r,i,12);
             int m = snprintf(buf, sizeof(buf),
                 "%s{\"id\":%s,\"name\":\"%s\",\"aircraft_id\":%s,\"route_id\":%s,"
                 "\"start_time\":\"%s\",\"end_time\":\"%s\",\"status\":\"%s\","
                 "\"flight_altitude\":%s,\"flight_speed\":%s,\"direction\":\"%s\","
-                "\"hover_point_idx\":%s,\"hover_duration\":%s}",
+                "\"hover_point_idx\":%s,\"hover_duration\":%s,\"heading\":%s}",
                 i ? "," : "", PQgetvalue(r,i,0), PQgetvalue(r,i,1), PQgetvalue(r,i,2),
                 PQgetvalue(r,i,3), PQgetvalue(r,i,4), et, PQgetvalue(r,i,6),
                 PQgetvalue(r,i,7), PQgetvalue(r,i,8), dir,
-                hidx, PQgetvalue(r,i,11));
+                hidx, PQgetvalue(r,i,11), hdg);
             while (off + m + 4 > cap) { cap *= 2; out = realloc(out, cap); }
             memcpy(out+off, buf, m); off += m;
         }
@@ -1144,7 +1145,7 @@ char *db_plan_get(int id)
              "to_char(p.start_time,'YYYY-MM-DD HH24:MI:SS'),"
              "to_char(p.end_time,'YYYY-MM-DD HH24:MI:SS'),p.status,"
              "p.flight_altitude,p.flight_speed,p.direction,"
-             "p.hover_point_idx,p.hover_duration "
+             "p.hover_point_idx,p.hover_duration,p.heading "
              "FROM flight_plans p WHERE p.id=%d", id);
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
@@ -1154,15 +1155,16 @@ char *db_plan_get(int id)
         const char *et = PQgetisnull(r,0,5) ? "null" : PQgetvalue(r,0,5);
         const char *dir = PQgetisnull(r,0,9) ? "forward" : PQgetvalue(r,0,9);
         const char *hidx = PQgetisnull(r,0,10) ? "-1" : PQgetvalue(r,0,10);
+        const char *hdg = PQgetisnull(r,0,12) ? "null" : PQgetvalue(r,0,12);
         snprintf(out, 1024,
                  "{\"id\":%s,\"name\":\"%s\",\"aircraft_id\":%s,\"route_id\":%s,"
                  "\"start_time\":\"%s\",\"end_time\":\"%s\",\"status\":\"%s\","
                  "\"flight_altitude\":%s,\"flight_speed\":%s,\"direction\":\"%s\","
-                 "\"hover_point_idx\":%s,\"hover_duration\":%s}",
+                 "\"hover_point_idx\":%s,\"hover_duration\":%s,\"heading\":%s}",
                  PQgetvalue(r,0,0), PQgetvalue(r,0,1), PQgetvalue(r,0,2),
                  PQgetvalue(r,0,3), PQgetvalue(r,0,4), et, PQgetvalue(r,0,6),
                  PQgetvalue(r,0,7), PQgetvalue(r,0,8), dir,
-                 hidx, PQgetvalue(r,0,11));
+                 hidx, PQgetvalue(r,0,11), hdg);
     }
     PQclear(r);
     DB_UNLOCK();
@@ -1174,7 +1176,7 @@ char *db_plan_get(int id)
  *        6=aircraft_category 7=max_speed 8=max_altitude 9=flight_altitude
  *        10=flight_speed 11=waypoints 12=direction
  *        13=climb_rate 14=descent_rate 15=vert_climb_rate 16=vtol_capable
- *        17=hover_point_idx 18=hover_duration */
+ *        17=hover_point_idx 18=hover_duration 19=heading */
 static void fill_plan_detail(PGresult *r, int row, PlanDetail *out)
 {
     snprintf(out->plan_name,  sizeof(out->plan_name),  "%s", PQgetvalue(r,row,0));
@@ -1200,6 +1202,7 @@ static void fill_plan_detail(PGresult *r, int row, PlanDetail *out)
     out->vtol_capable = (strcmp(vt,"t")==0 || strcmp(vt,"true")==0) ? 1 : 0;
     out->hover_point_idx = PQgetisnull(r,row,17) ? -1 : atoi(PQgetvalue(r,row,17));
     out->hover_duration  = atoi(PQgetvalue(r,row,18));
+    out->heading         = PQgetisnull(r,row,19) ? -1 : atoi(PQgetvalue(r,row,19));
 }
 
 /* 两个函数共用 SQL：一次性 JOIN 取全部字段(含性能+悬停) */
@@ -1210,7 +1213,7 @@ static const char *PLAN_DETAIL_SQL =
     "a.max_speed,a.max_altitude,"
     "p.flight_altitude,p.flight_speed,r.waypoints::text,p.direction,"
     "a.climb_rate,a.descent_rate,a.vert_climb_rate,a.vtol_capable,"
-    "p.hover_point_idx,p.hover_duration "
+    "p.hover_point_idx,p.hover_duration,p.heading "
     "FROM flight_plans p JOIN aircrafts a ON a.id=p.aircraft_id "
     "LEFT JOIN routes r ON r.id=p.route_id WHERE p.id=";
 
@@ -1240,6 +1243,42 @@ int db_plan_delete(int id)
     DB_LOCK();
     PGresult *r = PQexec(g_conn, sql);
     int ret = (PQresultStatus(r) == PGRES_COMMAND_OK) ? 0 : -1;
+    PQclear(r);
+    DB_UNLOCK();
+    return ret;
+}
+
+/* 更新计划属性(协调调度用)。heading: -1=置 NULL(自动), 0-359=自定义值。
+ * direction: NULL/空按 forward。返回 0=成功, -1=错误 */
+int db_plan_update(int id, int flight_altitude, int flight_speed,
+                   const char *direction, int heading)
+{
+    if (!g_conn) return -1;
+    char sets[512] = {0};
+    if (flight_altitude > 0)
+        snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets),
+                 "flight_altitude=%d,", flight_altitude);
+    if (flight_speed > 0)
+        snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets),
+                 "flight_speed=%d,", flight_speed);
+    if (direction && direction[0]) {
+        const char *dv = (strcmp(direction, "reverse") == 0) ? "reverse" : "forward";
+        snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "direction='%s',", dv);
+    }
+    /* heading: -1=置 NULL(自动), 0-359=自定义 */
+    if (heading >= 0)
+        snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "heading=%d,", heading);
+    else
+        snprintf(sets+strlen(sets), sizeof(sets)-strlen(sets), "heading=NULL,");
+    if (strlen(sets) == 0) return 0;
+    sets[strlen(sets)-1] = '\0';  /* 去尾逗号 */
+    char sql[640];
+    snprintf(sql, sizeof(sql),
+             "UPDATE flight_plans SET %s,updated_at=now() WHERE id=%d", sets, id);
+    DB_LOCK();
+    PGresult *r = PQexec(g_conn, sql);
+    int ret = (PQresultStatus(r) == PGRES_COMMAND_OK &&
+               atoi(PQcmdTuples(r)) > 0) ? 0 : -1;
     PQclear(r);
     DB_UNLOCK();
     return ret;

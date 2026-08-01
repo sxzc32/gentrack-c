@@ -103,6 +103,7 @@ typedef struct {
     /* 悬停(新增) */
     int    hover_point_idx;     /* -1=不悬停 */
     int    hover_duration;
+    int    heading;              /* 自定义航向(-1=自动计算,0-359=自定义) */
 } PlanDetail;
 
 int db_aircraft_create(const char *icao24, const char *callsign,
@@ -148,6 +149,10 @@ char *db_plan_get(int id);
  * 返回 0=成功(out 填充)，-1=不存在/错误 */
 int db_plan_get_detail(int plan_id, PlanDetail *out);
 int db_plan_delete(int id);
+/* 更新计划属性(协调调度用)。heading: -1=置 NULL(自动), 0-359=自定义值。
+ * direction: NULL/空按 forward。返回 0=成功, -1=错误 */
+int db_plan_update(int id, int flight_altitude, int flight_speed,
+                   const char *direction, int heading);
 
 /* ---------- ADSB 报文 ---------- */
 /* 插入一条生成的(send) ADSB 报文到 adsb_messages 表 */

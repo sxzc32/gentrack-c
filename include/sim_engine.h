@@ -108,6 +108,7 @@ typedef struct {
     double disp_direct_total;    /* 直飞总距离(米) */
     double disp_direct_route_d;  /* 目标航点在原航线上的累计距离(米), 接续飞行用 */
     char   disp_note[64];        /* 调度备注(推送前端显示) */
+    int    heading;              /* 计划级自定义航向(-1=自动计算 bearing,0-359=自定义) */
 } SimPlanCtx;
 
 /* 冲突段(scanPair 的 C 版本) */

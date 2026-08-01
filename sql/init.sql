@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS flight_plans (
     -- 旋翼悬停(计划级触发，仅 rotary_wing 生效)
     hover_point_idx INTEGER,           -- 悬停航点序号(0-based，NULL=不悬停)
     hover_duration INTEGER DEFAULT 0,  -- 悬停时长(秒)
+    heading INTEGER,                   -- 自定义航向(度,0-359)，NULL=按航点自动计算 bearing
     user_id INTEGER REFERENCES users(id),
     created_at TIMESTAMP DEFAULT now(),
     updated_at TIMESTAMP DEFAULT now()
@@ -102,6 +103,8 @@ ALTER TABLE flight_plans ADD COLUMN IF NOT EXISTS direction VARCHAR(16) DEFAULT 
 -- 兼容旧库：悬停字段
 ALTER TABLE flight_plans ADD COLUMN IF NOT EXISTS hover_point_idx INTEGER;
 ALTER TABLE flight_plans ADD COLUMN IF NOT EXISTS hover_duration INTEGER DEFAULT 0;
+-- 兼容旧库：自定义航向字段
+ALTER TABLE flight_plans ADD COLUMN IF NOT EXISTS heading INTEGER;
 
 -- ADSB报文表(生成的/send 报文)
 CREATE TABLE IF NOT EXISTS adsb_messages (

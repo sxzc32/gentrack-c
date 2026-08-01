@@ -579,6 +579,59 @@ static struct MHD_Response *h_plan_schedule(int id, ConnState *st, int *out_stat
     return ok_response(out_status, NULL);
 }
 
+/* PUT /api/plans/<id> — 更新计划属性(协调调度用)
+ * body: {flight_altitude?, flight_speed?, direction?, heading?}
+ * heading: null/缺失=自动计算, 数字=0-359 自定义 */
+static struct MHD_Response *h_plan_update(int id, ConnState *st, int *out_status)
+{
+    cJSON *root = parse_json_body(st, NULL, out_status);
+    if (!root) return err_response(400, 400, "JSON 格式错误", out_status);
+    int flight_alt = jint(root, "flight_altitude", 0);
+    int flight_spd = jint(root, "flight_speed", 0);
+    const char *dir = jstr(root, "direction");
+    /* heading: 显式 null/缺失 → -1(自动)；数字 → 0-359 */
+    int heading = -1;
+    cJSON *jh = cJSON_GetObjectItem(root, "heading");
+    if (jh && cJSON_IsNumber(jh)) {
+        heading = jh->valueint;
+        if (heading < 0) heading = 0;
+        if (heading > 359) heading = heading % 360;
+    }
+    if (flight_alt <= 0 || flight_spd <= 0) {
+        cJSON_Delete(root);
+        return err_response(400, 400, "飞行高度和速度必须大于 0", out_status);
+    }
+    /* 性能包线校验(与 h_plan_create 一致) */
+    int aircraft_id = 0;
+    {
+        char *pjson = db_plan_get(id);
+        if (pjson) {
+            cJSON *pj = cJSON_Parse(pjson); free(pjson);
+            if (pj) {
+                cJSON *ja = cJSON_GetObjectItem(pj, "aircraft_id");
+                if (ja) aircraft_id = ja->valueint;
+                cJSON_Delete(pj);
+            }
+        }
+    }
+    if (aircraft_id > 0) {
+        char *env_json = db_aircraft_get_envelope(aircraft_id);
+        if (env_json && env_json[0]) {
+            char env_msg[256] = {0};
+            if (!validate_perf_envelope(env_json, (double)flight_alt, (double)flight_spd,
+                                        env_msg, sizeof(env_msg))) {
+                free(env_json); cJSON_Delete(root);
+                return err_response(400, 400, env_msg, out_status);
+            }
+        }
+        free(env_json);
+    }
+    int rc = db_plan_update(id, flight_alt, flight_spd, dir, heading);
+    cJSON_Delete(root);
+    if (rc != 0) return err_response(500, 500, "更新失败(计划可能不存在)", out_status);
+    return ok_response(out_status, NULL);
+}
+
 /* 取消调度：status 回 'created' */
 static struct MHD_Response *h_plan_unschedule(int id, int *out_status)
 {
@@ -1118,6 +1171,7 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
                 free(s);
                 return ok_response(out_status, data);
             }
+            if (strcasecmp(method, "PUT") == 0)    return h_plan_update(id, st, out_status);
             if (strcasecmp(method, "POST") == 0)   return h_plan_start(id, out_status);
             if (strcasecmp(method, "DELETE") == 0) {
                 db_plan_delete(id);
