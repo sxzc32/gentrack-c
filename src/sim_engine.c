@@ -1098,12 +1098,9 @@ int sim_session_dispatch(int user_id, int plan_id, int cmd,
     SimPlanCtx *p = &s->plans[pidx];
     double vt = s->virtual_time;
 
-    /* 先清除所有事件型调度状态(HOLD/DIRECT/HEADING)，新指令覆盖 */
-    p->disp_hold_vt = 0;
-    p->disp_hold_sec = 0;
-    p->disp_direct_vt = 0;
-    p->disp_direct_wp = -1;
-    p->disp_heading_vt = 0;
+    /* 注意：事件型调度(HOLD/DIRECT/HEADING)的清除放在各 case 内部
+     * sim_compute_position 之后，否则会先清除旧调度导致取到的
+     * 当前位置退回航线位置，而非航向飞行中的真实位置。 */
     p->disp_note[0] = '\0';
 
     switch (cmd) {
@@ -1112,6 +1109,11 @@ int sim_session_dispatch(int user_id, int plan_id, int cmd,
         p->disp_terminated = 0;
         p->disp_speed_kmh = 0;
         p->disp_alt_m = 0;
+        p->disp_hold_vt = 0;
+        p->disp_hold_sec = 0;
+        p->disp_direct_vt = 0;
+        p->disp_direct_wp = -1;
+        p->disp_heading_vt = 0;
         snprintf(p->disp_note, sizeof(p->disp_note), "已取消调度");
         printf("[sim] user=%d plan=%d 调度取消\n", user_id, plan_id);
         break;
@@ -1138,10 +1140,13 @@ int sim_session_dispatch(int user_id, int plan_id, int cmd,
 
     case SIM_DISP_HOLD:
         if (hold_sec <= 0) hold_sec = 60;
-        /* 计算当前位置作为等待点 */
+        /* 计算当前位置作为等待点(保留旧调度状态以获取真实位置) */
         {
             SimPoint cur;
             if (sim_compute_position(p, vt, &cur)) {
+                /* 取到真实位置后清除旧事件调度 */
+                p->disp_direct_vt = 0; p->disp_direct_wp = -1;
+                p->disp_heading_vt = 0;
                 p->disp_hold_vt = vt;
                 p->disp_hold_sec = hold_sec;
                 p->disp_hold_lat = cur.lat;
@@ -1161,10 +1166,13 @@ int sim_session_dispatch(int user_id, int plan_id, int cmd,
             pthread_mutex_unlock(&s->mtx);
             return -3;
         }
-        /* 计算当前位置作为直飞起点 */
+        /* 计算当前位置作为直飞起点(保留旧调度状态以获取真实位置) */
         {
             SimPoint cur;
             if (sim_compute_position(p, vt, &cur)) {
+                /* 取到真实位置后清除旧事件调度 */
+                p->disp_hold_vt = 0; p->disp_hold_sec = 0;
+                p->disp_heading_vt = 0;
                 p->disp_direct_vt = vt;
                 p->disp_direct_wp = wp_idx;
                 p->disp_direct_from_lat = cur.lat;
@@ -1195,10 +1203,13 @@ int sim_session_dispatch(int user_id, int plan_id, int cmd,
             pthread_mutex_unlock(&s->mtx);
             return -3;
         }
-        /* 计算当前位置作为航向飞行起点 */
+        /* 计算当前位置作为航向飞行起点(保留旧调度状态以获取真实位置) */
         {
             SimPoint cur;
             if (sim_compute_position(p, vt, &cur)) {
+                /* 取到真实位置后清除旧事件调度 */
+                p->disp_hold_vt = 0; p->disp_hold_sec = 0;
+                p->disp_direct_vt = 0; p->disp_direct_wp = -1;
                 p->disp_heading_vt = vt;
                 p->disp_heading_val = heading;
                 p->disp_heading_from_lat = cur.lat;
