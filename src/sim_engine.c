@@ -44,6 +44,10 @@ static const char *SIM_ALERT_SEVERITY[SIM_AT_COUNT] = {
     "critical", "critical", "warning"
 };
 
+/* 告警宽限期(虚拟时间秒): 高倍速下500ms检测周期对应大量虚拟时间，
+ * 冲突可能在两个检测点间短暂消失。宽限期内不解除告警，避免闪烁。 */
+#define SIM_ALERT_GRACE_VT_SEC  120.0
+
 /* ---------- 全局会话表 ---------- */
 static SimSession g_sessions[SIM_MAX_SESSIONS];
 static pthread_mutex_t g_sessions_mtx = PTHREAD_MUTEX_INITIALIZER;
@@ -600,6 +604,7 @@ static void sim_check_session_alerts(SimSession *s)
                 /* 在 a 侧写(a<b) */
                 target[a][SIM_AT_SEP_H].active = 1;
                 target[a][SIM_AT_SEP_H].paired_plan_id = plan_ids[b];
+                target[a][SIM_AT_SEP_H].last_seen_vt = vt;
             }
         }
     }
@@ -614,12 +619,14 @@ static void sim_check_session_alerts(SimSession *s)
         if (viol == 1) {
             target[i][SIM_AT_AIR_PROHIBITED].active = 1;
             target[i][SIM_AT_AIR_PROHIBITED].airspace_id = as_id;
+            target[i][SIM_AT_AIR_PROHIBITED].last_seen_vt = vt;
             snprintf(target[i][SIM_AT_AIR_PROHIBITED].airspace_name,
                      sizeof(target[i][SIM_AT_AIR_PROHIBITED].airspace_name), "%s", as_name);
             /* 禁飞区优先：清除限飞区 */
         } else if (viol == 2) {
             target[i][SIM_AT_AIR_RESTRICTED].active = 1;
             target[i][SIM_AT_AIR_RESTRICTED].airspace_id = as_id;
+            target[i][SIM_AT_AIR_RESTRICTED].last_seen_vt = vt;
             snprintf(target[i][SIM_AT_AIR_RESTRICTED].airspace_name,
                      sizeof(target[i][SIM_AT_AIR_RESTRICTED].airspace_name), "%s", as_name);
         }
@@ -662,11 +669,25 @@ static void sim_check_session_alerts(SimSession *s)
                 actions[n_actions].pos = pos_snap[i];
                 n_actions++;
             } else if (was_active && !now_active) {
-                /* resolve */
-                actions[n_actions].action = 0;
-                actions[n_actions].plan_id = pid;
-                actions[n_actions].type_idx = t;
-                n_actions++;
+                /* 宽限期检查: 高倍速下冲突可能在检测点间短暂消失，
+                 * 若距上次检测到未超过宽限期，保持告警活跃不解除 */
+                double grace_elapsed = vt - old_alerts[i][t].last_seen_vt;
+                if (grace_elapsed < SIM_ALERT_GRACE_VT_SEC) {
+                    /* 宽限期内: 保持旧告警活跃(不生成resolve动作) */
+                    target[i][t].active = 1;
+                    target[i][t].paired_plan_id = old_alerts[i][t].paired_plan_id;
+                    target[i][t].airspace_id = old_alerts[i][t].airspace_id;
+                    target[i][t].last_seen_vt = old_alerts[i][t].last_seen_vt;
+                    snprintf(target[i][t].airspace_name,
+                             sizeof(target[i][t].airspace_name),
+                             "%s", old_alerts[i][t].airspace_name);
+                } else {
+                    /* 超过宽限期: 解除告警 */
+                    actions[n_actions].action = 0;
+                    actions[n_actions].plan_id = pid;
+                    actions[n_actions].type_idx = t;
+                    n_actions++;
+                }
             } else if (changed) {
                 /* resolve + create */
                 actions[n_actions].action = 0;
@@ -1426,8 +1447,14 @@ char *sim_session_state(int user_id)
         }
     }
 
-    /* 5. alerts: 活跃仿真告警详情(供前端显示告警消息) */
+    /* 5. alerts: 活跃仿真告警详情(供前端显示告警消息)
+     *   来源1: active_alerts — 实时检测(500ms周期)，高倍速下可能漏检
+     *   来源2: 冲突段(conflicts) — 预扫描结果，vt落在段内时补充告警
+     *   合并去重: 同一 plan_id 的 sep_horizontal 只保留一条 */
     cJSON *alerts_arr = cJSON_CreateArray();
+    /* 记录已有 sep_h 告警的 plan_id，避免冲突段重复添加 */
+    int sep_h_listed[SIM_MAX_PLANS_PER_SESS];
+    int n_sep_h_listed = 0;
     for (int i = 0; i < n_plans; i++) {
         for (int t = 0; t < SIM_AT_COUNT; t++) {
             if (!alerts_snap[i][t].active) continue;
@@ -1449,6 +1476,7 @@ char *sim_session_state(int user_id)
                 snprintf(msg, sizeof(msg),
                          "仿真间隔告警: 计划[%s] 与 计划[%s] 水平间隔<10km 且高度差<300m",
                          plans_snap[i].plan_name, peer_name);
+                sep_h_listed[n_sep_h_listed++] = plans_snap[i].plan_id;
             } else {
                 const char *as_desc = (t == SIM_AT_AIR_PROHIBITED) ? "禁飞区" : "限飞区";
                 snprintf(msg, sizeof(msg),
@@ -1464,6 +1492,30 @@ char *sim_session_state(int user_id)
             }
             cJSON_AddItemToArray(alerts_arr, a);
         }
+    }
+
+    /* 来源2: vt 落在冲突段内时，补充间隔告警(弥补高倍速下实时检测漏检) */
+    for (int i = 0; i < n_conf; i++) {
+        if (vt < conf_snap[i].start_sec || vt > conf_snap[i].end_sec) continue;
+        /* 去重: plan_a 已有 sep_h 告警则跳过 */
+        int already = 0;
+        for (int k = 0; k < n_sep_h_listed; k++) {
+            if (sep_h_listed[k] == conf_snap[i].plan_a) { already = 1; break; }
+        }
+        if (already) continue;
+        cJSON *a = cJSON_CreateObject();
+        cJSON_AddNumberToObject(a, "plan_id", conf_snap[i].plan_a);
+        cJSON_AddStringToObject(a, "plan_name", conf_snap[i].name_a);
+        cJSON_AddStringToObject(a, "type", "sep_horizontal");
+        cJSON_AddStringToObject(a, "severity", "critical");
+        char msg[256] = {0};
+        snprintf(msg, sizeof(msg),
+                 "仿真间隔告警: 计划[%s] 与 计划[%s] 水平间隔<10km 且高度差<300m",
+                 conf_snap[i].name_a, conf_snap[i].name_b);
+        cJSON_AddStringToObject(a, "message", msg);
+        cJSON_AddNumberToObject(a, "paired_plan_id", conf_snap[i].plan_b);
+        cJSON_AddItemToArray(alerts_arr, a);
+        sep_h_listed[n_sep_h_listed++] = conf_snap[i].plan_a;
     }
 
     cJSON *root = cJSON_CreateObject();

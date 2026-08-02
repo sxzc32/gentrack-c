@@ -132,6 +132,10 @@ typedef struct {
     int    paired_plan_id;       /* sep_h: 对侧 plan_id */
     char   airspace_name[128];   /* 空域告警: 命中的空域名 */
     int    airspace_id;
+    double last_seen_vt;         /* 最后一次检测到告警的虚拟时刻(秒)
+                                  * 宽限期机制: 高倍速下500ms检测周期对应
+                                  * 大量虚拟时间，冲突可能在两个检测点间
+                                  * 短暂消失。宽限期避免告警被立即解除。 */
 } SimActiveAlert;
 
 /* 用户仿真会话 */
