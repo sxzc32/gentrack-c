@@ -9,6 +9,13 @@ HIREDIS_DIR  = /home/app/packet/source/gitee/zcgeos
 
 INCLUDES = -I$(MHD_PREFIX)/include -I/usr/include/cjson -I./include
 INCLUDES += -I$(PG_PREFIX)/include
+# libwebsockets: 系统未装，从 Debian deb 解包到用户级 prefix（含 rpath 运行期查找）
+LWS_PREFIX   = /home/app/.local/lws
+INCLUDES += -I$(LWS_PREFIX)/usr/include
+# mosquitto 客户端头文件优先取源码树（/usr/local 装的是 broker 头，
+# 缺 mosquitto/ 子目录布局，<mosquitto/mqtt_protocol.h> 等无法解析）
+MOSQ_SRC     = /home/app/packet/source/gitee/mosquitto
+INCLUDES += -I$(MOSQ_SRC)/include
 INCLUDES += -I$(MOSQ_PREFIX)/include
 INCLUDES += -I$(HIREDIS_DIR)/inc
 INCLUDES += -I/usr/include
@@ -17,6 +24,8 @@ LDFLAGS = -L$(MHD_PREFIX)/lib -L/usr/local/lib -L/usr/lib/x86_64-linux-gnu
 LDFLAGS += -L/usr/lib/x86_64-linux-gnu/cjson
 LDFLAGS += -L$(PG_PREFIX)/lib
 LDFLAGS += -L$(MOSQ_PREFIX)/lib
+LDFLAGS += -L$(LWS_PREFIX)/usr/lib/x86_64-linux-gnu
+LDFLAGS += -Wl,-rpath,$(LWS_PREFIX)/usr/lib/x86_64-linux-gnu
 LDFLAGS += -L$(HIREDIS_DIR)/lib
 LDFLAGS += -L/usr/lib64
 

@@ -1243,7 +1243,8 @@ static struct MHD_Response *dispatch(const char *method, const char *url,
 
 /* ---------- libmicrohttpd 回调 ---------- */
 
-static int ahc(void *cls, struct MHD_Connection *conn,
+/* 返回类型用 MHD 1.0.1 的 enum MHD_Result（旧版 int 与新头文件回调签名不兼容） */
+static enum MHD_Result ahc(void *cls, struct MHD_Connection *conn,
                const char *url, const char *method, const char *version,
                const char *upload_data, size_t *upload_data_size,
                void **con_cls)
