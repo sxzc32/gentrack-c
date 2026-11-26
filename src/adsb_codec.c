@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* adsb_codec.c —— ADSB 报文编解码
  *
  * CAT21 v2.6 (ASTERIX) 二进制编解码实现。

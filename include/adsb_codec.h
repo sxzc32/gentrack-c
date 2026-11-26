@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 #ifndef GENTRACK_ADSB_CODEC_H
 #define GENTRACK_ADSB_CODEC_H
 

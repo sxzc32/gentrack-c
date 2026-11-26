@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* sim_engine.c —— 飞行仿真引擎实现
  *
  * 单引擎线程遍历所有活跃会话(SimSession)，按 user_id 索引：

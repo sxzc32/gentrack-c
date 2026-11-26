@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* auth.c —— 密码哈希与 token 管理 */
 
 #include "auth.h"

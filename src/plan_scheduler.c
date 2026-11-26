@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* plan_scheduler.c —— 飞行计划定时调度后台线程
  *
  * 5s 轮询 status='scheduled' 的飞行计划，对 start_time 已到(且在 5min 窗口内)的计划，

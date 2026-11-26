@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 #ifndef GENTRACK_PLAN_SCHEDULER_H
 #define GENTRACK_PLAN_SCHEDULER_H
 

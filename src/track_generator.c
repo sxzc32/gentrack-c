@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* track_generator.c —— 根据飞行计划+航线+飞行器生成航迹并发布 */
 
 #define _GNU_SOURCE

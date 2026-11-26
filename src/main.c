@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* main.c —— gentrack-c 程序入口：加载配置、初始化各模块、启动服务、信号处理 */
 
 #include "config.h"

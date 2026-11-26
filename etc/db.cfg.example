@@ -1,0 +1,6 @@
+hostaddr=127.0.0.1
+port=5432
+dbname=gentrack
+timeout=3
+user=your_db_user
+pswd=your_db_password

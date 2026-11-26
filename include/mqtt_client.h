@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 #ifndef GENTRACK_MQTT_CLIENT_H
 #define GENTRACK_MQTT_CLIENT_H
 

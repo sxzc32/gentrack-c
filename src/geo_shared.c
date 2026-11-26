@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* geo_shared.c —— 共享大圆几何工具实现
  *
  * 提取自 track_generator.c（gc_distance/gc_interpolate/bearing/parse_waypoints）

@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* database.c —— PostgreSQL 数据持久化层 */
 
 #define _GNU_SOURCE

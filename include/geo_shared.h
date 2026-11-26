@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 #ifndef GENTRACK_GEO_SHARED_H
 #define GENTRACK_GEO_SHARED_H
 

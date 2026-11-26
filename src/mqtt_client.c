@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* mqtt_client.c —— MQTT 收发，接收 ADSB 报文后解析并通过 WebSocket 推送 */
 
 #define _GNU_SOURCE

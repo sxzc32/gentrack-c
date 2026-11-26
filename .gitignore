@@ -4,9 +4,21 @@ gentrack_server
 gmon.out
 *.o
 *.out
+build/
+bin/
 
 # 编辑器
 .vscode/
 .idea/
 *.swp
 *~
+
+# 运行日志
+logs/
+run/
+
+# 运行时配置（含真实密码/账号），请用 .example 模板
+etc/db.cfg
+etc/redis.cfg
+etc/mqtt.cfg
+etc/env.cfg

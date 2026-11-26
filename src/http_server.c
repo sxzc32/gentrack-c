@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* http_server.c —— 基于 libmicrohttpd 的 REST API 服务 */
 
 #define _GNU_SOURCE

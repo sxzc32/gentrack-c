@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* config.c —— 从 etc/ 目录加载 db/mqtt/redis 配置 */
 
 #include "config.h"

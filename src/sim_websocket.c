@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* sim_websocket.c —— 飞行仿真状态 WebSocket 推送服务（独立端口 7780）
  *
  * 架构（仿 websocket_server.c，但改为按 user_id 定向推送）：

@@ -1,3 +1,9 @@
+/*
+ * SPDX-License-Identifier: MIT
+ *
+ * Copyright (c) 2026 sxzc (xzc@example.com)
+ */
+
 /* websocket_server.c —— 基于 libwebsockets 的 WebSocket 长连接广播服务
  *
  * 架构：
